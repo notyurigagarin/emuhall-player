@@ -5,6 +5,7 @@
    its main thread. The proven Win32 presenter remains the Windows default. */
 #include "desktop.h"
 #include "achievements.h"
+#include "audio_pacing.h"
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
@@ -1380,15 +1381,15 @@ int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,in
     core_current();
     return ok;
 }
-void eh_desktop_audio(const int16_t *samples,size_t frames,unsigned volume,int mute,unsigned speed){
+void eh_desktop_audio(const int16_t *samples,size_t frames,int volume,int mute,unsigned speed){
     if(!audio||!samples||frames>1024*1024)return;
     // Bound queued input to 100 ms. A stalled device must not grow memory forever.
     p_SDL_SetAudioStreamFrequencyRatio(audio,speed/100.0f);
     int queued=p_SDL_GetAudioStreamQueued(audio);if(queued>(int)(source_rate*4*speed/100/10)){p_SDL_ClearAudioStream(audio);}
     if(mute)return;
-    if(volume==100){p_SDL_PutAudioStreamData(audio,samples,(int)frames*4);return;}
+    if(volume>=100){p_SDL_PutAudioStreamData(audio,samples,(int)frames*4);return;}
     int16_t block[2048];size_t offset=0;
-    while(offset<frames){size_t count=frames-offset;if(count>1024)count=1024;for(size_t i=0;i<count*2;i++)block[i]=(int16_t)(samples[offset*2+i]*volume/100);p_SDL_PutAudioStreamData(audio,block,(int)count*4);offset+=count;}
+    while(offset<frames){size_t count=frames-offset;if(count>1024)count=1024;for(size_t i=0;i<count*2;i++)block[i]=eh_audio_scale(samples[offset*2+i],volume);p_SDL_PutAudioStreamData(audio,block,(int)count*4);offset+=count;}
 }
 /* The engine changed its audio rate while running (SET_SYSTEM_AV_INFO): SDL resamples from the new rate. */
 void eh_desktop_audio_rate(double rate){

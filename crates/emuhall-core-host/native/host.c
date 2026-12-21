@@ -982,14 +982,14 @@ static size_t audio_batch(const int16_t *data,size_t frames){
         double speed=fast_forward?fast_forward_speed/100.0:1.0;
         double step=core_rate*speed/(OUT_RATE*(fast_forward?1.0:rate_ratio));
         EnterCriticalSection(&audio_lock);
-        for(size_t i=0;i<frames;i++){int16_t l=audio_muted?0:(int16_t)(data[i*2]*audio_volume/100),r=audio_muted?0:(int16_t)(data[i*2+1]*audio_volume/100);
+        for(size_t i=0;i<frames;i++){int16_t l=audio_muted?0:eh_audio_scale(data[i*2],audio_volume),r=audio_muted?0:eh_audio_scale(data[i*2+1],audio_volume);
             while(resample_pos<1.0){eh_stretch_push((int16_t)(prev_l+(l-prev_l)*resample_pos),(int16_t)(prev_r+(r-prev_r)*resample_pos),fast_forward?1.0:audio_tempo,ring_put);resample_pos+=step;}
             resample_pos-=1.0;prev_l=l;prev_r=r;}
         LeaveCriticalSection(&audio_lock);
         SetEvent(audio_wake);
     }
 #else
-    if(show_window)eh_desktop_audio(data,frames,(unsigned)audio_volume,audio_muted||(fast_forward&&fast_forward_mute),fast_forward?fast_forward_speed:100);
+    if(show_window)eh_desktop_audio(data,frames,audio_volume,audio_muted||(fast_forward&&fast_forward_mute),fast_forward?fast_forward_speed:100);
 #endif
     return frames;
 }

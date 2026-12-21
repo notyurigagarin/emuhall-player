@@ -11,7 +11,7 @@ int eh_desktop_focus(void);
 int eh_desktop_key(int key);
 int16_t eh_desktop_pointer(unsigned id);
 int eh_desktop_video(const uint32_t*,unsigned,unsigned,int,int);
-void eh_desktop_audio(const int16_t*,size_t,unsigned,int,unsigned);
+void eh_desktop_audio(const int16_t*,size_t,int,int,unsigned);
 void eh_desktop_audio_rate(double);
 void eh_desktop_pause(int);
 void eh_desktop_close(void);

@@ -29,6 +29,13 @@ int main(void){
     for(unsigned i=0;i<4800;i++)eh_stretch_push(1000,1000,1.0,collect);
     unsigned before=samples;for(unsigned i=0;i<4800;i++)eh_stretch_push(1000,1000,1.0,collect);
     if(samples-before!=4800){puts("FAIL time stretch did not return to direct playback");return 8;}
-    puts("PASS healthy refill, feedback regression, sustained shortage, recovery and jitter");
+    /* Volume: quieter, never louder or distorted, for negative samples too (the Linux and Android bug of 2.0.0). */
+    const int16_t wave[]={-32768,-20000,-1,0,1,20000,32767};
+    for(int volume=0;volume<=100;volume+=5)for(unsigned i=0;i<sizeof wave/sizeof *wave;i++){
+        int scaled=eh_audio_scale(wave[i],volume),expected=wave[i]*volume/100;
+        if(scaled!=expected){printf("FAIL volume %d turned %d into %d\n",volume,wave[i],scaled);return 9;}
+    }
+    if(eh_audio_scale(-20000,50)!=-10000||eh_audio_scale(12345,100)!=12345||eh_audio_scale(-5,0)!=0){puts("FAIL volume ends");return 10;}
+    puts("PASS healthy refill, feedback regression, sustained shortage, recovery, jitter and volume");
     return 0;
 }
