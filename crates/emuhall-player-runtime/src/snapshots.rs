@@ -7,7 +7,11 @@ use std::{
     path::Path,
 };
 
+/// Verified state, payload stored as is (states written before compression).
 const MAGIC: &[u8; 8] = b"EHSAVE01";
+/// Verified state, payload deflate-compressed. Emulator states are mostly empty or repeated memory: a 96 MB PS2
+/// state is a few MB. The header still describes the uncompressed payload (size and digest).
+const MAGIC_PACKED: &[u8; 8] = b"EHSAVE02";
 pub const MAX_STATE: usize = 256 * 1024 * 1024;
 const MAX_HEADER: usize = 4096;
 
@@ -38,6 +42,17 @@ impl Identity {
                 || (self.target == "x86_64-windows"
                     && self.core == MUPEN_BEFORE_TEXTURE_FIX
                     && running.core == MUPEN_AFTER_TEXTURE_FIX))
+    }
+    /// `restores`, also accepting a state saved by another build of the same engine made from the same upstream
+    /// source. `same_source` lists those builds' file hashes (the player works them out from the engines' build
+    /// records). Rebuilding an engine with another compiler or build script changes its file, not the format of its
+    /// states; the game and platform must still match, the payload checksum still applies, and the engine itself
+    /// still rejects a state it cannot restore.
+    pub fn restores_with(&self, running: &Identity, same_source: &[String]) -> bool {
+        self.restores(running)
+            || (self.game == running.game
+                && self.target == running.target
+                && same_source.contains(&self.core))
     }
     /// The first identity part that differs, for an actionable message.
     pub fn mismatch(&self, running: &Identity) -> &'static str {
@@ -82,6 +97,9 @@ pub struct Header {
     pub identity: Identity,
     pub size: usize,
     pub digest: String,
+    /// Stored (compressed) payload length; only in EHSAVE02 states.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed: Option<usize>,
 }
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -103,7 +121,8 @@ fn read_header(file: &mut fs::File) -> Result<Header> {
     let mut prefix = [0u8; 12];
     file.read_exact(&mut prefix)
         .context("This is an older or incomplete save state")?;
-    if &prefix[..8] != MAGIC {
+    let packed = &prefix[..8] == MAGIC_PACKED;
+    if !packed && &prefix[..8] != MAGIC {
         bail!("This older state has no compatibility information");
     }
     let n = u32::from_le_bytes(prefix[8..12].try_into()?) as usize;
@@ -114,9 +133,14 @@ fn read_header(file: &mut fs::File) -> Result<Header> {
     file.read_exact(&mut bytes)?;
     let header: Header = serde_json::from_slice(&bytes)?;
     header.identity.validate()?;
+    let stored = match (packed, header.packed) {
+        (false, None) => header.size,
+        (true, Some(stored)) if stored > 0 && stored < header.size => stored,
+        _ => bail!("Invalid save-state header"),
+    };
     if header.size == 0
         || header.size > MAX_STATE
-        || file.metadata()?.len() != (12 + n + header.size) as u64
+        || file.metadata()?.len() != (12 + n + stored) as u64
     {
         bail!("Incomplete or oversized save state");
     }
@@ -140,7 +164,7 @@ fn legacy_file_size(file: &mut fs::File) -> Result<usize> {
     }
     let mut prefix = [0; 8];
     let n = file.read(&mut prefix)?;
-    if prefix[..n] == MAGIC[..n] {
+    if prefix[..n] == MAGIC[..n] || prefix[..n] == MAGIC_PACKED[..n] {
         bail!("Verified-format states cannot bypass compatibility checks");
     }
     Ok(size as usize)
@@ -156,27 +180,54 @@ pub fn load_legacy_into(path: &Path, target: &mut [u8]) -> Result<usize> {
     Ok(size)
 }
 pub fn load(path: &Path, expected: &Identity) -> Result<Vec<u8>> {
+    load_with(path, expected, &[])
+}
+/// `load`, accepting states of the same-source engine builds in `same_source` (see `Identity::restores_with`).
+pub fn load_with(path: &Path, expected: &Identity, same_source: &[String]) -> Result<Vec<u8>> {
     expected.validate()?;
     let mut file = fs::File::open(path)?;
     let header = read_header(&mut file)?;
-    if !header.identity.restores(expected) {
+    if !header.identity.restores_with(expected, same_source) {
         bail!("{}", header.identity.mismatch(expected));
     }
     let mut bytes = vec![0; header.size];
-    file.read_exact(&mut bytes)?;
+    read_payload(&mut file, &header, &mut bytes)?;
     if digest(&bytes) != header.digest {
-        bail!("The save-state checksum does not match; the previous backup is preserved");
+        bail!("The save-state checksum does not match");
     }
     Ok(bytes)
 }
+/// Reads the payload that follows the header into `target` (exactly `header.size` bytes), inflating a packed one.
+fn read_payload(file: &mut fs::File, header: &Header, target: &mut [u8]) -> Result<()> {
+    match header.packed {
+        None => file.read_exact(target)?,
+        Some(stored) => {
+            let mut inflate = flate2::read::DeflateDecoder::new(file.take(stored as u64));
+            inflate.read_exact(target).context("Damaged save state")?;
+            if inflate.read(&mut [0u8; 1])? != 0 {
+                bail!("Damaged save state");
+            }
+        }
+    }
+    Ok(())
+}
 pub fn load_into(path: &Path, expected: &Identity, target: &mut [u8]) -> Result<usize> {
+    load_into_with(path, expected, &[], target)
+}
+/// `load_into`, accepting states of the same-source engine builds in `same_source` (see `Identity::restores_with`).
+pub fn load_into_with(
+    path: &Path,
+    expected: &Identity,
+    same_source: &[String],
+    target: &mut [u8],
+) -> Result<usize> {
     expected.validate()?;
     let mut file = fs::File::open(path)?;
     let header = read_header(&mut file)?;
-    if !header.identity.restores(expected) || header.size > target.len() {
+    if !header.identity.restores_with(expected, same_source) || header.size > target.len() {
         bail!("Incompatible save-state buffer");
     }
-    file.read_exact(&mut target[..header.size])?;
+    read_payload(&mut file, &header, &mut target[..header.size])?;
     if digest(&target[..header.size]) != header.digest {
         bail!("Save-state checksum mismatch");
     }
@@ -258,23 +309,95 @@ fn replace(from: &Path, to: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Writes a verified, compressed state. A state is a slot the player chose to overwrite, so no backup copy is kept
+/// (a full copy per slot doubled the space states take); an older-format `.bak` beside it is removed.
 pub fn save(path: &Path, identity: &Identity, state: &[u8]) -> Result<()> {
     identity.validate()?;
     if state.is_empty() || state.len() > MAX_STATE {
         bail!("Unsupported save-state size");
     }
+    let mut deflate = flate2::write::DeflateEncoder::new(
+        Vec::with_capacity(state.len() / 4),
+        flate2::Compression::fast(),
+    );
+    deflate.write_all(state)?;
+    let packed = deflate.finish()?;
+    // Data that does not compress is stored as is.
+    let (magic, payload, stored) = if packed.len() < state.len() {
+        (MAGIC_PACKED, packed.as_slice(), Some(packed.len()))
+    } else {
+        (MAGIC, state, None)
+    };
     let header = serde_json::to_vec(&Header {
         identity: identity.clone(),
         size: state.len(),
         digest: digest(state),
+        packed: stored,
     })?;
     if header.len() > MAX_HEADER {
         bail!("Oversized save-state header");
     }
     let mut prefix = [0; 12];
-    prefix[..8].copy_from_slice(MAGIC);
+    prefix[..8].copy_from_slice(magic);
     prefix[8..].copy_from_slice(&(header.len() as u32).to_le_bytes());
-    write_parts(path, &[&prefix, &header, state], true)
+    write_parts(path, &[&prefix, &header, payload], false)?;
+    remove_state_backup(path);
+    Ok(())
+}
+fn remove_state_backup(path: &Path) {
+    if let Some(name) = path.file_name() {
+        let _ = fs::remove_file(path.with_file_name(format!("{}.bak", name.to_string_lossy())));
+    }
+}
+/// Rewrites an uncompressed verified state (EHSAVE01) in the compressed format and removes its `.bak` copy.
+/// Returns the bytes freed. States that do not verify, legacy raw states and packed states are left untouched
+/// (apart from a stale `.bak` beside a packed one).
+pub fn compact(path: &Path) -> Result<u64> {
+    let before = fs::metadata(path)?.len()
+        + path
+            .file_name()
+            .and_then(|name| {
+                fs::metadata(path.with_file_name(format!("{}.bak", name.to_string_lossy()))).ok()
+            })
+            .map_or(0, |meta| meta.len());
+    let mut file = fs::File::open(path)?;
+    let header = read_header(&mut file)?;
+    if header.packed.is_none() {
+        let mut bytes = vec![0; header.size];
+        read_payload(&mut file, &header, &mut bytes)?;
+        if digest(&bytes) != header.digest {
+            bail!("Save-state checksum mismatch");
+        }
+        drop(file);
+        save(path, &header.identity, &bytes)?;
+    } else {
+        drop(file);
+        remove_state_backup(path);
+    }
+    Ok(before.saturating_sub(fs::metadata(path)?.len()))
+}
+/// Compacts every `*.state` under `root` (see [`compact`]). Returns the bytes freed.
+pub fn compact_all(root: &Path) -> u64 {
+    let mut freed = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind)
+                    if kind.is_file() && path.extension().is_some_and(|ext| ext == "state") =>
+                {
+                    freed += compact(&path).unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+    }
+    freed
 }
 
 #[cfg(test)]
@@ -282,6 +405,43 @@ mod tests {
     use super::*;
     fn identity() -> Identity {
         Identity::local("a".repeat(64), "b".repeat(64), "c".repeat(64))
+    }
+    #[test]
+    fn same_source_engine_builds_restore_each_other_states_for_the_same_game_and_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.state");
+        let saved = identity();
+        save(&path, &saved, b"original synthetic state").unwrap();
+        let mut rebuilt = saved.clone();
+        rebuilt.core = "d".repeat(64);
+        let same_source = vec![saved.core.clone()];
+        // Without the list the rebuilt engine refuses; with it, the state loads into either buffer.
+        assert!(load(&path, &rebuilt).is_err());
+        assert_eq!(
+            load_with(&path, &rebuilt, &same_source).unwrap(),
+            b"original synthetic state"
+        );
+        let mut target = vec![0; 64];
+        assert_eq!(
+            load_into_with(&path, &rebuilt, &same_source, &mut target).unwrap(),
+            24
+        );
+        // Another game, another platform or an unlisted build still refuse.
+        for part in [0, 1, 2] {
+            let mut other = rebuilt.clone();
+            match part {
+                0 => other.game = "e".repeat(64),
+                1 => other.target = "aarch64-android".into(),
+                _ => {}
+            }
+            let list = if part == 2 {
+                vec!["f".repeat(64)]
+            } else {
+                same_source.clone()
+            };
+            assert!(load_with(&path, &other, &list).is_err());
+            assert!(!saved.restores_with(&other, &list));
+        }
     }
     #[test]
     fn graphics_only_mupen_transition_accepts_only_the_reviewed_forward_hash_pair() {
@@ -335,16 +495,14 @@ mod tests {
         assert!(load(&p, &id).is_err());
     }
     #[test]
-    fn interrupted_and_legacy_states_never_reach_the_core_and_backups_survive() {
+    fn interrupted_and_legacy_states_never_reach_the_core() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("state.state");
         let id = identity();
         save(&p, &id, b"first").unwrap();
         save(&p, &id, b"second-variable-length").unwrap();
-        assert_eq!(
-            load(&dir.path().join("state.state.bak"), &id).unwrap(),
-            b"first"
-        );
+        assert!(!dir.path().join("state.state.bak").exists());
+        assert_eq!(load(&p, &id).unwrap(), b"second-variable-length");
         let bytes = fs::read(&p).unwrap();
         for size in [0, 7, 12, bytes.len() - 1] {
             fs::write(&p, &bytes[..size]).unwrap();
@@ -357,9 +515,62 @@ mod tests {
         let mut raw = [0; 16];
         assert_eq!(load_legacy_into(&p, &mut raw).unwrap(), 16);
         assert_eq!(&raw, b"legacy-raw-state");
-        assert_eq!(
-            load(&dir.path().join("state.state.bak"), &id).unwrap(),
-            b"first"
-        );
+    }
+    /// Writes a state the way builds before compression did (EHSAVE01, raw payload, with a .bak copy).
+    fn save_uncompressed(path: &Path, id: &Identity, state: &[u8]) {
+        let header = serde_json::to_vec(&Header {
+            identity: id.clone(),
+            size: state.len(),
+            digest: digest(state),
+            packed: None,
+        })
+        .unwrap();
+        let mut prefix = [0; 12];
+        prefix[..8].copy_from_slice(MAGIC);
+        prefix[8..].copy_from_slice(&(header.len() as u32).to_le_bytes());
+        write_parts(path, &[&prefix, &header, state], true).unwrap();
+    }
+    #[test]
+    fn states_are_compressed_and_older_ones_still_load_and_compact() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = identity();
+        // Emulator memory: long empty runs with some data, like a console's RAM.
+        let mut state = vec![0u8; 4 * 1024 * 1024];
+        for (i, byte) in state.iter_mut().enumerate().step_by(97) {
+            *byte = (i % 251) as u8;
+        }
+        let packed = dir.path().join("state1.state");
+        save(&packed, &id, &state).unwrap();
+        assert!(fs::metadata(&packed).unwrap().len() < state.len() as u64 / 4);
+        assert_eq!(load(&packed, &id).unwrap(), state);
+        assert_eq!(inspect(&packed).unwrap().size, state.len());
+        let mut target = vec![0; state.len()];
+        assert_eq!(load_into(&packed, &id, &mut target).unwrap(), state.len());
+        assert_eq!(target, state);
+        assert!(legacy_size(&packed).is_err());
+        // A damaged compressed payload is rejected, never handed to the engine.
+        let mut damaged = fs::read(&packed).unwrap();
+        let middle = damaged.len() - 40;
+        damaged[middle] ^= 0x5a;
+        fs::write(dir.path().join("damaged.state"), &damaged).unwrap();
+        assert!(load(&dir.path().join("damaged.state"), &id).is_err());
+        // Uncompressed states from older builds load, and compacting shrinks them and drops their .bak.
+        let old = dir.path().join("state2.state");
+        save_uncompressed(&old, &id, b"older generation");
+        save_uncompressed(&old, &id, &state);
+        assert!(dir.path().join("state2.state.bak").exists());
+        assert_eq!(load(&old, &id).unwrap(), state);
+        let freed = compact_all(dir.path());
+        assert!(freed > state.len() as u64 / 2);
+        assert!(!dir.path().join("state2.state.bak").exists());
+        assert_eq!(load(&old, &id).unwrap(), state);
+        assert!(inspect(&old).unwrap().packed.is_some());
+        // Data that does not compress is stored as is and still verifies.
+        let noise: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        let raw = dir.path().join("state3.state");
+        save(&raw, &id, &noise).unwrap();
+        assert_eq!(load(&raw, &id).unwrap(), noise);
     }
 }

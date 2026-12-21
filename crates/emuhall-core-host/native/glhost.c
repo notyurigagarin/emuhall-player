@@ -50,6 +50,12 @@ static void (APIENTRY *p_glReadPixels)(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum
 #define glReadBuffer p_glReadBuffer
 #endif
 static GLuint fbo,color,depth;static unsigned fbo_w,fbo_h;
+#ifdef __ANDROID__
+/* OpenGL ES: frames are read as RGBA bytes (BGRA is optional there) and byte swapping does not exist. */
+#define GLES_HOST 1
+#else
+#define GLES_HOST 0
+#endif
 static PFNGLGENFRAMEBUFFERSPROC p_glGenFramebuffers;static PFNGLBINDFRAMEBUFFERPROC p_glBindFramebuffer;
 static PFNGLFRAMEBUFFERTEXTURE2DPROC p_glFramebufferTexture2D;static PFNGLGENRENDERBUFFERSPROC p_glGenRenderbuffers;
 static PFNGLBINDRENDERBUFFERPROC p_glBindRenderbuffer;static PFNGLRENDERBUFFERSTORAGEPROC p_glRenderbufferStorage;
@@ -156,14 +162,14 @@ int eh_gl_framebuffer(unsigned width,unsigned height,int with_depth,int with_ste
     /* Cores such as GLideN64 cache this name. Resize its attachments in place. */
     GLint read_fbo=0,draw_fbo=0,texture=0,renderbuffer=0,pack=0,unpack=0;
     const GLenum unpack_names[]={GL_UNPACK_ALIGNMENT,GL_UNPACK_ROW_LENGTH,GL_UNPACK_SKIP_ROWS,GL_UNPACK_SKIP_PIXELS,GL_UNPACK_SWAP_BYTES};
-    GLint unpack_values[5];for(unsigned i=0;i<5;i++)glGetIntegerv(unpack_names[i],&unpack_values[i]);
+    const unsigned unpack_count=GLES_HOST?4:5;GLint unpack_values[5]={0};for(unsigned i=0;i<unpack_count;i++)glGetIntegerv(unpack_names[i],&unpack_values[i]);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read_fbo);glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw_fbo);
     glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);glGetIntegerv(GL_RENDERBUFFER_BINDING,&renderbuffer);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pack);glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpack);
     uint32_t *blank=calloc((size_t)width*height,sizeof(uint32_t));if(!blank)return 0;
     if(!color)glGenTextures(1,&color);
     p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);glBindTexture(GL_TEXTURE_2D,color);
-    for(unsigned i=0;i<5;i++)glPixelStorei(unpack_names[i],i==0?4:0);
+    for(unsigned i=0;i<unpack_count;i++)glPixelStorei(unpack_names[i],i==0?4:0);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,blank);free(blank);
     if(!fbo)p_glGenFramebuffers(1,&fbo);
@@ -187,7 +193,7 @@ int eh_gl_framebuffer(unsigned width,unsigned height,int with_depth,int with_ste
     }
     memset(pbo_pending,0,sizeof(pbo_pending));pbo_write=pbo_read=0;fbo_w=width;fbo_h=height;
     glBindTexture(GL_TEXTURE_2D,texture);p_glBindRenderbuffer(GL_RENDERBUFFER,renderbuffer);
-    for(unsigned i=0;i<5;i++)glPixelStorei(unpack_names[i],unpack_values[i]);
+    for(unsigned i=0;i<unpack_count;i++)glPixelStorei(unpack_names[i],unpack_values[i]);
     p_glBindBuffer(GL_PIXEL_PACK_BUFFER,pack);p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER,unpack);
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER,read_fbo);p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw_fbo);
     if(!ok)fprintf(stderr,"OpenGL: the frame buffer is incomplete\n");
@@ -195,6 +201,11 @@ int eh_gl_framebuffer(unsigned width,unsigned height,int with_depth,int with_ste
 }
 
 uintptr_t eh_gl_current_framebuffer(void){return fbo;}
+/* Makes the picture at least width x height, keeping it as large as it already is (the engine keeps the same names). */
+int eh_gl_fit(unsigned width,unsigned height,int with_depth,int with_stencil){
+    if(width<=fbo_w&&height<=fbo_h)return 1;
+    return eh_gl_framebuffer(width>fbo_w?width:fbo_w,height>fbo_h?height:fbo_h,with_depth,with_stencil);
+}
 
 /* Starts copying the engine's finished frame (bottom-left origin) into a pixel buffer, and hands back the previous
    frame from the other one, top row first, as 0x00RRGGBB. Every piece of GL state touched here is put back: engines
@@ -213,7 +224,7 @@ static int pbo_take(int slot,int wait,int bottom_left,uint32_t *out,unsigned *ou
     if(!pixels)return -1;
     for(unsigned y=0;y<h;y++){
         const uint32_t *src=pixels+(size_t)(bottom_left?h-1-y:y)*w;uint32_t *dst=out+(size_t)y*w;
-        for(unsigned x=0;x<w;x++)dst[x]=src[x]&0xffffff;
+        if(GLES_HOST){for(unsigned x=0;x<w;x++){uint32_t p=src[x];dst[x]=((p&0xff)<<16)|(p&0xff00)|((p>>16)&0xff);}}else for(unsigned x=0;x<w;x++)dst[x]=src[x]&0xffffff;
     }
     p_glUnmapBuffer(GL_PIXEL_PACK_BUFFER);*out_w=w;*out_h=h;return 1;
 }
@@ -222,9 +233,9 @@ int eh_gl_read(unsigned width,unsigned height,int bottom_left,uint32_t *out,unsi
     GLint read_fbo=0,pack_buffer=0,alignment=4,row_length=0,skip_rows=0,skip_pixels=0,swap_bytes=0,read_buffer=0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read_fbo);glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pack_buffer);
     glGetIntegerv(GL_PACK_ALIGNMENT,&alignment);glGetIntegerv(GL_PACK_ROW_LENGTH,&row_length);
-    glGetIntegerv(GL_PACK_SKIP_ROWS,&skip_rows);glGetIntegerv(GL_PACK_SKIP_PIXELS,&skip_pixels);glGetIntegerv(GL_PACK_SWAP_BYTES,&swap_bytes);
+    glGetIntegerv(GL_PACK_SKIP_ROWS,&skip_rows);glGetIntegerv(GL_PACK_SKIP_PIXELS,&skip_pixels);if(!GLES_HOST)glGetIntegerv(GL_PACK_SWAP_BYTES,&swap_bytes);
     glPixelStorei(GL_PACK_ALIGNMENT,4);glPixelStorei(GL_PACK_ROW_LENGTH,0);
-    glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);glPixelStorei(GL_PACK_SWAP_BYTES,0);
+    glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);if(!GLES_HOST)glPixelStorei(GL_PACK_SWAP_BYTES,0);
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);glGetIntegerv(GL_READ_BUFFER,&read_buffer);glReadBuffer(GL_COLOR_ATTACHMENT0);
     int now=pbo_write,delivered=0;
     /* All copies still in flight: wait for the oldest and show it, so no frame is ever dropped. This only waits when
@@ -233,7 +244,7 @@ int eh_gl_read(unsigned width,unsigned height,int bottom_left,uint32_t *out,unsi
     if(delivered>=0){
         p_glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);
         p_glBindBuffer(GL_PIXEL_PACK_BUFFER,pbo[now]);
-        glReadPixels(0,0,width,height,GL_BGRA,GL_UNSIGNED_INT_8_8_8_8_REV,NULL); /* Queued; returns at once. */
+        if(GLES_HOST)glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,NULL);else glReadPixels(0,0,width,height,GL_BGRA,GL_UNSIGNED_INT_8_8_8_8_REV,NULL); /* Queued; returns at once. */
         if(p_glFenceSync)pbo_fence[now]=p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);
         pbo_w[now]=width;pbo_h[now]=height;pbo_pending[now]=1;pbo_write=(now+1)%PBO_SLOTS;
         /* Otherwise the oldest finished copy, one per frame for an even cadence; never wait for it. Without fences
@@ -242,7 +253,7 @@ int eh_gl_read(unsigned width,unsigned height,int bottom_left,uint32_t *out,unsi
     }
     glReadBuffer(read_buffer);
     glPixelStorei(GL_PACK_ALIGNMENT,alignment);glPixelStorei(GL_PACK_ROW_LENGTH,row_length);
-    glPixelStorei(GL_PACK_SKIP_ROWS,skip_rows);glPixelStorei(GL_PACK_SKIP_PIXELS,skip_pixels);glPixelStorei(GL_PACK_SWAP_BYTES,swap_bytes);
+    glPixelStorei(GL_PACK_SKIP_ROWS,skip_rows);glPixelStorei(GL_PACK_SKIP_PIXELS,skip_pixels);if(!GLES_HOST)glPixelStorei(GL_PACK_SWAP_BYTES,swap_bytes);
     p_glBindBuffer(GL_PIXEL_PACK_BUFFER,pack_buffer);
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER,read_fbo);
     return delivered;

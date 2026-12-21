@@ -13,17 +13,53 @@ extern "C" {
 }
 static SESSION: OnceLock<Mutex<Peer>> = OnceLock::new();
 const DELAY: usize = 6;
+// Internet rooms go through the relay over TLS: the system TLS library on computers, rustls with the Mozilla roots on
+// Android (which has no system TLS library for native code).
+#[cfg(not(target_os = "android"))]
+type TlsStream = native_tls::TlsStream<TcpStream>;
+#[cfg(target_os = "android")]
+type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 enum Transport {
     Direct(TcpStream),
-    Relay(Box<native_tls::TlsStream<TcpStream>>),
+    Relay(Box<TlsStream>),
 }
 impl Transport {
     fn socket(&self) -> &TcpStream {
         match self {
             Self::Direct(s) => s,
+            #[cfg(not(target_os = "android"))]
             Self::Relay(s) => s.get_ref(),
+            #[cfg(target_os = "android")]
+            Self::Relay(s) => &s.sock,
         }
     }
+}
+#[cfg(not(target_os = "android"))]
+fn tls_connect(host: &str, stream: TcpStream) -> io::Result<TlsStream> {
+    let connector = native_tls::TlsConnector::new().map_err(io::Error::other)?;
+    connector
+        .connect(host, stream)
+        .map_err(|_| invalid("Could not verify the relay's TLS connection"))
+}
+#[cfg(target_os = "android")]
+fn tls_connect(host: &str, mut stream: TcpStream) -> io::Result<TlsStream> {
+    use std::sync::Arc;
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // ring is the only cryptography rustls is built with here, so the default builder uses it.
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| invalid("Invalid relay host"))?;
+    let mut connection =
+        rustls::ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
+    // The handshake (and the certificate check) completes here, so a relay that can't be verified fails at once.
+    while connection.is_handshaking() {
+        connection
+            .complete_io(&mut stream)
+            .map_err(|_| invalid("Could not verify the relay's TLS connection"))?;
+    }
+    Ok(rustls::StreamOwned::new(connection, stream))
 }
 impl Read for Transport {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -74,13 +110,16 @@ fn relay_connect(config: &Value) -> io::Result<Transport> {
     address.set_nodelay(true)?;
     address.set_read_timeout(Some(Duration::from_secs(5)))?;
     address.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut stream = if config["tls"] == true {
-        let connector = native_tls::TlsConnector::new().map_err(io::Error::other)?;
-        Transport::Relay(Box::new(
-            connector
-                .connect(host, address)
-                .map_err(|_| invalid("Could not verify the relay's TLS connection"))?,
-        ))
+    let relay = if config["tls"] == true {
+        Some(Transport::Relay(Box::new(tls_connect(
+            host,
+            address.try_clone()?,
+        )?)))
+    } else {
+        None
+    };
+    let mut stream = if let Some(relay) = relay {
+        relay
     } else if address.peer_addr()?.ip().is_loopback() {
         Transport::Direct(address)
     } else {
@@ -127,6 +166,23 @@ fn failure(error: impl std::fmt::Display) -> i32 {
     println!("{}", json!({"event":"error","message":error.to_string()}));
     let _ = io::stdout().flush();
     -1
+}
+/// Why two room identities (emuhall-lockstep-v2/game/engine/build/settings) differ, in words a player can act on.
+fn mismatch(local: &str, remote: &str) -> &'static str {
+    let (local, remote): (Vec<&str>, Vec<&str>) =
+        (local.split('/').collect(), remote.split('/').collect());
+    let differs = |field: usize| local.get(field) != remote.get(field);
+    if local.len() != 5 || remote.len() != 5 || differs(0) {
+        "Your friend's EmuHall is a different version. Both players need the same EmuHall version"
+    } else if differs(1) {
+        "You have different copies of this game. Both players need the same game file"
+    } else if differs(2) {
+        "You chose different emulators for this game. Pick the same one in Game engines"
+    } else if differs(3) {
+        "Your emulators are different versions. Both players need the same EmuHall version"
+    } else {
+        "Your emulator settings for this console differ. Match them (or reset them) on both devices"
+    }
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -241,10 +297,14 @@ fn start(config: Value) -> io::Result<Peer> {
         json!({"protocol":"EmuHall/1","nonce":nonce,"identity":identity,"host":host}),
     )?;
     let hello = read_json(&mut stream)?;
-    if hello["protocol"] != "EmuHall/1" || hello["identity"] != identity || hello["host"] == host {
-        return Err(invalid(
-            "Both players need the same game, emulator build and settings",
-        ));
+    if hello["protocol"] != "EmuHall/1" || hello["host"] == host {
+        return Err(invalid("This room uses another netplay version"));
+    }
+    if hello["identity"] != identity {
+        return Err(invalid(mismatch(
+            identity,
+            hello["identity"].as_str().unwrap_or(""),
+        )));
     }
     let remote_nonce = hello["nonce"]
         .as_str()
@@ -361,6 +421,27 @@ pub extern "C" fn eh_netplay_finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_room_says_what_differs() {
+        let base = "emuhall-lockstep-v2/game/snes9x/source-abc1234/opts";
+        assert!(
+            mismatch(base, "emuhall-lockstep-v2/other/snes9x/source-abc1234/opts")
+                .contains("copies of this game")
+        );
+        assert!(
+            mismatch(base, "emuhall-lockstep-v2/game/fceumm/source-abc1234/opts")
+                .contains("different emulators")
+        );
+        assert!(
+            mismatch(base, "emuhall-lockstep-v2/game/snes9x/source-0000000/opts")
+                .contains("different versions")
+        );
+        assert!(
+            mismatch(base, "emuhall-lockstep-v2/game/snes9x/source-abc1234/other")
+                .contains("settings")
+        );
+        assert!(mismatch(base, "emuhall-lockstep-v1/game/x/y/z/w").contains("EmuHall version"));
+    }
     fn pair() -> (Peer, Peer) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

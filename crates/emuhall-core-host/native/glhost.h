@@ -6,6 +6,7 @@
 
 int eh_gl_create(int core_profile,unsigned major,unsigned minor); /* 1 when a context of at least that version exists. */
 int eh_gl_framebuffer(unsigned width,unsigned height,int with_depth,int with_stencil);
+int eh_gl_fit(unsigned width,unsigned height,int with_depth,int with_stencil); /* grows the picture; never shrinks it */
 uintptr_t eh_gl_current_framebuffer(void);
 retro_proc_address_t eh_gl_proc(const char *name);
 /* Starts reading the frame just drawn and delivers the previous one into out (1), nothing yet (0) or fails (-1). */

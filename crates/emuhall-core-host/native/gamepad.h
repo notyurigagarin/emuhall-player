@@ -14,10 +14,13 @@ int eh_pad_init(void); /* 1 when SDL3 is available, 0 when only XInput (or nothi
 void eh_pad_read(eh_pad *out); /* Poll all devices; return player one. */
 void eh_pad_read_port(unsigned port,eh_pad *out);
 void eh_pad_list(void);
+void eh_pad_refresh(void); /* Open newly connected controllers now (SDL reported one). */
 void eh_pad_probe(void);
-unsigned eh_pad_gestures(void); /* Physical Guide and Back+Start, before remapping. */
+unsigned eh_pad_gestures(void); /* Physical Guide (1), Back+Start (2) and Select alone (4), before remapping. */
 int eh_pad_rumble(unsigned port,unsigned effect,uint16_t strength);
 void eh_pad_rumble_enabled(int enabled);
+/* Android on-screen controls: 0 while no controller is connected, 1 always, 2 never. */
+void eh_pad_touch_mode(int mode);
 void eh_pad_stop_rumble(void);
 void eh_pad_shutdown(void);
 #endif

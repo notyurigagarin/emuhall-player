@@ -28,7 +28,7 @@ body:
   - type: input
     id: system
     attributes:
-      label: OS, CPU and GPU
+      label: OS, CPU and GPU, or phone model
       placeholder: e.g. Windows 11 23H2, Ryzen 5 5600, RTX 3060
     validations:
       required: true

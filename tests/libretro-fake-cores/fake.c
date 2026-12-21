@@ -89,8 +89,36 @@ static void register_options(void){
     static struct retro_core_options_v2 options={NULL,definitions};
     env(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2,&options);
 }
+#ifdef EH_API_PROBE
+/* Exercises the Libretro requests the host answers since 2026-12-08; any wrong answer aborts the session. */
+static unsigned frame_time_calls,buffer_status_calls,av_changed;static retro_usec_t last_usec;
+static void RETRO_CALLCONV probe_frame_time(retro_usec_t usec){frame_time_calls++;last_usec=usec;if(usec<=0)abort();}
+static void RETRO_CALLCONV probe_buffer_status(bool active,unsigned occupancy,bool underrun){(void)active;(void)underrun;buffer_status_calls++;if(occupancy>100)abort();}
+static void probe_load(void){
+    struct retro_perf_callback perf;memset(&perf,0,sizeof(perf));
+    if(!env(RETRO_ENVIRONMENT_GET_PERF_INTERFACE,&perf)||!perf.get_time_usec||!perf.get_cpu_features||!perf.get_perf_counter||!perf.perf_register||!perf.perf_start||!perf.perf_stop||!perf.perf_log)abort();
+    retro_time_t a=perf.get_time_usec();struct retro_perf_counter counter={"probe",0,0,0,false};perf.perf_register(&counter);perf.perf_start(&counter);perf.perf_stop(&counter);
+    if(!counter.registered||counter.call_cnt!=1||perf.get_time_usec()<a)abort();
+    uint64_t caps=0;if(!env(RETRO_ENVIRONMENT_GET_INPUT_DEVICE_CAPABILITIES,&caps)||!(caps&(1u<<RETRO_DEVICE_JOYPAD))||!(caps&(1u<<RETRO_DEVICE_ANALOG)))abort();
+    const char *assets=NULL,*path=NULL;if(!env(RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY,&assets)||!assets||!env(RETRO_ENVIRONMENT_GET_LIBRETRO_PATH,&path)||!path||!strstr(path,"api_probe"))abort();
+    unsigned version=0;if(!env(RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION,&version)||version<1)abort();
+    struct retro_message message={"Synthetic core message",60};if(!env(RETRO_ENVIRONMENT_SET_MESSAGE,&message))abort();
+    struct retro_variable bad={"fixture_mode","not-a-choice"},good={"fixture_mode","standard"},unknown={"no_such_option","x"};
+    if(!env(RETRO_ENVIRONMENT_SET_VARIABLE,NULL)||env(RETRO_ENVIRONMENT_SET_VARIABLE,&bad)||env(RETRO_ENVIRONMENT_SET_VARIABLE,&unknown)||!env(RETRO_ENVIRONMENT_SET_VARIABLE,&good))abort();
+    struct retro_throttle_state throttle={99,-1};if(!env(RETRO_ENVIRONMENT_GET_THROTTLE_STATE,&throttle)||throttle.mode!=RETRO_THROTTLE_NONE)abort();
+    int context=-1;if(!env(RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT,&context)||context!=RETRO_SAVESTATE_CONTEXT_NORMAL)abort();
+    bool jit=false;if(!env(RETRO_ENVIRONMENT_GET_JIT_CAPABLE,&jit))abort();
+    struct retro_led_interface led={NULL};if(!env(RETRO_ENVIRONMENT_GET_LED_INTERFACE,&led)||!led.set_led_state)abort();led.set_led_state(0,1);
+    float hz=0;if(!env(RETRO_ENVIRONMENT_GET_TARGET_REFRESH_RATE,&hz)||!(hz>1))abort();
+}
+#endif
 RETRO_API void retro_set_environment(retro_environment_t cb){
     env=cb;
+#ifdef EH_API_PROBE
+    struct retro_frame_time_callback frame_time={probe_frame_time,16667};if(!env(RETRO_ENVIRONMENT_SET_FRAME_TIME_CALLBACK,&frame_time))abort();
+    struct retro_audio_buffer_status_callback status={probe_buffer_status};if(!env(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK,&status))abort();
+    if(!env(RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL,&(unsigned){4})||!env(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS,&(bool){true}))abort();
+#endif
 #ifdef EH_VARIABLE_STATES
     uint64_t quirks=RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE;
     if(!env(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS,&quirks)||!(quirks&RETRO_SERIALIZATION_QUIRK_FRONT_VARIABLE_SIZE))abort();
@@ -150,6 +178,9 @@ memset(&hw,0,sizeof(hw));hw.context_type=RETRO_HW_CONTEXT_OPENGL_CORE;hw.version
 hw.context_reset=gl_reset;hw.context_destroy=gl_destroy;hw.bottom_left_origin=true;hw.depth=true;
 if(!env(RETRO_ENVIRONMENT_SET_HW_RENDER,&hw))return false;
 #endif
+#ifdef EH_API_PROBE
+probe_load();
+#endif
 struct retro_variable option={"fixture_mode",NULL};
 #ifdef EH_NDS
 /* melonDS DS registers options during game loading, rather than set_environment.
@@ -177,6 +208,15 @@ poll();int held=input(0,RETRO_DEVICE_JOYPAD,0,RETRO_DEVICE_ID_JOYPAD_A);if(held)
 for(unsigned y=0;y<144;y++)for(unsigned x=0;x<160;x++){unsigned ring=((x-80)*(x-80)+(y-72)*(y-72)+frame*100)/200;pixels[y*160+x]=((ring%2)?0x103a35:0x75edbb)^(held?0x303060:0);}
 int16_t sound[1600];for(int i=0;i<800;i++)sound[i*2]=sound[i*2+1]=held?((i%100<50)?1200:-1200):0;
 /* Like real cores (SkyEmu), only present what the frontend reports as enabled. */
+#ifdef EH_API_PROBE
+if(frame_time_calls<frame+1)abort();
+if(frame==10){
+    /* Larger than the frame buffers the session started with: must be refused, not crash the presenter. */
+    struct retro_system_av_info big={{5000,5000,5000,5000,0},{50.0,32000.0}};if(env(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,&big))abort();
+    struct retro_system_av_info next={{128,112,160,144,8.0f/7.0f},{50.0,32000.0}};if(!env(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,&next))abort();av_changed=1;
+}
+if(frame==59)fprintf(stderr,"Synthetic core: API probe passed (%u frame times, last %lld us, picture changed %u)\n",frame_time_calls,(long long)last_usec,av_changed);
+#endif
 int av=0;env(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE,&av);
 if(av&2)audio(sound,800);
 #ifdef EH_GL

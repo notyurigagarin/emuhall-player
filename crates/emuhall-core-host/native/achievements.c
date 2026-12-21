@@ -40,6 +40,10 @@ static rc_client_t *client;
 static rc_libretro_memory_regions_t regions;
 static struct retro_memory_map *memory_map;
 static int regions_ready,game_loaded;
+/* Set while the engine has shared no memory yet; it has MEMORY_WAIT_FRAMES frames (about 15 seconds) to do so. */
+#define MEMORY_WAIT_FRAMES 900u
+static int awaiting_memory;static unsigned memory_wait_frames;
+void eh_ra_shutdown(void);
 static int regions_dirty=1;
 static void *memory_pointers[3];
 static size_t memory_sizes[3];
@@ -155,7 +159,7 @@ static DWORD WINAPI badge_thread(LPVOID param){
     if(MultiByteToWideChar(CP_UTF8,0,job->url,-1,url,1200)&&WinHttpCrackUrl(url,0,0,&parts)&&parts.nScheme==INTERNET_SCHEME_HTTPS&&parts.nPort==443){
         host[parts.dwHostNameLength]=0;path[parts.dwUrlPathLength]=0;
         if(_wcsicmp(host,L"media.retroachievements.org")&&_wcsicmp(host,L"retroachievements.org"))goto done;
-        session=WinHttpOpen(L"EmuHall/1.1.2",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+        session=WinHttpOpen(L"EmuHall/2.0.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
         if(session){WinHttpSetTimeouts(session,3000,3000,3000,3000);connection=WinHttpConnect(session,host,443,0);}
         if(connection)request=WinHttpOpenRequest(connection,L"GET",path,NULL,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE);
         if(request){
@@ -343,7 +347,8 @@ static unsigned long long clock_ms(void){
 #ifdef _WIN32
     return GetTickCount64();
 #else
-    struct timespec now;if(timespec_get(&now,TIME_UTC)==TIME_UTC)return (unsigned long long)now.tv_sec*1000+(unsigned long long)now.tv_nsec/1000000;
+    /* clock_gettime: Android's C library has timespec_get only from API 29. */
+    struct timespec now;if(clock_gettime(CLOCK_REALTIME,&now)==0)return (unsigned long long)now.tv_sec*1000+(unsigned long long)now.tv_nsec/1000000;
     return 0;
 #endif
 }
@@ -485,6 +490,8 @@ static void challenge_changed(const rc_client_achievement_t *a,int active){
     }
 }
 
+static void RC_CCONV log_message(const char *message,const rc_client_t *c){(void)c;fprintf(stderr,"RetroAchievements: %s\n",message?message:"");}
+
 static void status(const char *message){
     fprintf(stderr,"RetroAchievements: %s\n",message);
     char text[600],json[700];json_string(text,sizeof(text),message);snprintf(json,sizeof(json),"{\"event\":\"ra-status\",\"message\":%s}",text);eh_event(json);
@@ -549,19 +556,40 @@ static void RC_CCONV on_login(int result,const char *error,rc_client_t *c,void *
     rc_client_begin_identify_and_load_game(c,console_id,content_path,content_data,content_size,on_game_loaded,NULL);
 }
 
+/* Every file rcheevos hashes is read through src/disc.rs: compressed GameCube discs (Dolphin's RVZ and WIA, CISO)
+   as the disc they hold, any other file as it is (and by its UTF-8 path on every system). */
+void *eh_disc_open(const char *path);
+void eh_disc_seek(void *handle,int64_t offset,int origin);
+int64_t eh_disc_tell(void *handle);
+size_t eh_disc_read(void *handle,void *buffer,size_t requested);
+void eh_disc_close(void *handle);
+static void use_disc_reader(void){
+    static int ready;if(ready)return;ready=1;
+    rc_hash_filereader_t reader={eh_disc_open,eh_disc_seek,eh_disc_tell,eh_disc_read,eh_disc_close};
+    rc_hash_init_custom_filereader(&reader);
+}
+
 /* RetroAchievements' fingerprint of a game file (discs are hashed from their boot executable), without signing in.
    Lets the library name a disc whose file name says nothing (e.g. "SLES_009.72.bin"). 0 when not hashable. */
 int eh_ra_hash(const char *system,const char *path,char out[33]){
+    use_disc_reader();
     unsigned console=console_for(system);
-    /* Identification support does not advertise unverified achievement runtime integration. */
-    if(!strcmp(system,"megadrive"))console=RC_CONSOLE_MEGA_DRIVE;
-    if(!strcmp(system,"sms"))console=RC_CONSOLE_MASTER_SYSTEM;
-    if(!strcmp(system,"gg"))console=RC_CONSOLE_GAME_GEAR;
     return console&&rc_hash_generate_from_file(out,console,path);
 }
 
 /* The engine in use, for the user agent RetroAchievements asks for: "<core name>/<version>", no spaces. */
+static char core_library[64];
+int eh_ra_hardcore(void);
+/* RetroAchievements forbids some engine settings in hardcore (cheat devices, forced regions, overclocking). The
+   list is rcheevos' own, keyed by the engine's library name; the player swaps in an allowed choice. */
+int eh_ra_setting_allowed(const char *key,const char *value){
+    if(!eh_ra_hardcore()||!core_library[0]||!key||!value)return 1;
+    const rc_disallowed_setting_t *disallowed=rc_libretro_get_disallowed_settings_for_system(core_library,console_id);
+    return !disallowed||rc_libretro_is_setting_allowed(disallowed,key,value);
+}
+
 void eh_ra_set_core(const char *name,const char *version){
+    snprintf(core_library,sizeof(core_library),"%s",name?name:"");
     char n[48],v[40];snprintf(n,sizeof(n),"%s",name&&*name?name:"unknown");snprintf(v,sizeof(v),"%s",version&&*version?version:"0");
     for(char *p=n;*p;p++)if(*p==' '||*p=='/'||*p=='('||*p==')')*p='_';
     v[strcspn(v," ()")]=0;if(v[0]=='v'||v[0]=='V')memmove(v,v+1,strlen(v));
@@ -605,16 +633,31 @@ int eh_ra_start(const char *args,const char *path,const void *data,size_t size,v
     char system[16]={0},user[128]={0},token[128]={0};int hardcore=0;
     if(client||sscanf(args,"%15s %d %127s %127s",system,&hardcore,user,token)!=4)return 0;
     console_id=console_for(system);if(!console_id){status("RetroAchievements does not support this system.");return 0;}
+    /* The engine is the authority on whether achievements can work: one that never shares a memory region or a memory
+       map cannot be read. Some engines share theirs only once the emulated console has booted, on their first frames
+       (Dolphin publishes its map from the first retro_run, and reports no RAM before that), so the decision waits for
+       the frames to run (eh_ra_frame) instead of being made here, while the game may not have started yet. */
+    {
+        int shared=memory_map!=NULL;
+        static const unsigned regions_ids[]={RETRO_MEMORY_SYSTEM_RAM,RETRO_MEMORY_SAVE_RAM,RETRO_MEMORY_VIDEO_RAM};
+        for(unsigned i=0;i<3&&!shared;i++)if(memory_size&&memory_size(regions_ids[i])>0)shared=1;
+        awaiting_memory=!shared;memory_wait_frames=0;
+        if(!shared)fprintf(stderr,"RetroAchievements: the engine shares no game memory yet; waiting for its first frames\n");
+    }
 #ifdef _WIN32
     InitializeCriticalSection(&toast_lock);
 #endif
     core_memory_data=memory_data;core_memory_size=memory_size;
     refresh_memory();
+    use_disc_reader();
     client=rc_client_create(read_memory,server_call);if(!client)return 0;
+    /* rcheevos' own account in the session log: the fingerprint it computed and why identifying failed (a disc it could
+       not read, an unknown version). Its information lines carry no token or password. */
+    rc_client_enable_logging(client,RC_CLIENT_LOG_LEVEL_INFO,log_message);
     char clause[64]="";rc_client_get_user_agent_clause(client,clause,sizeof(clause));
     char os[48];os_clause(os,sizeof(os));
     /* RetroAchievements' format: EmulatorName/version (OS version) core/version, then the rcheevos clause. */
-    snprintf(user_agent,sizeof(user_agent),"EmuHall/1.1.2 (%s) %s %s",os,core_clause[0]?core_clause:"unknown/0",clause);
+    snprintf(user_agent,sizeof(user_agent),"EmuHall/2.0.0 (%s) %s %s",os,core_clause[0]?core_clause:"unknown/0",clause);
     rc_client_set_event_handler(client,on_event);
     rc_client_set_allow_background_memory_reads(client,0); /* Memory is read only between frames, on this thread. */
     rc_client_set_hardcore_enabled(client,hardcore);
@@ -636,6 +679,16 @@ int eh_ra_start(const char *args,const char *path,const void *data,size_t size,v
 void eh_ra_frame(void){
     if(!client)return;
     refresh_memory();
+    if(awaiting_memory){
+        size_t mapped=0;if(regions_ready)for(unsigned i=0;i<regions.count;i++)if(regions.data[i])mapped+=regions.size[i];
+        if(mapped){awaiting_memory=0;fprintf(stderr,"RetroAchievements: the engine shared its memory after %u frames\n",memory_wait_frames);}
+        else if(++memory_wait_frames>=MEMORY_WAIT_FRAMES){
+            /* It never did: the menu offers no achievements rather than a list nothing can track. */
+            fprintf(stderr,"RetroAchievements: this engine shares no game memory; achievements are off for this session\n");
+            eh_event("{\"event\":\"ra-unsupported\",\"reason\":\"engine-memory\"}");
+            eh_ra_shutdown();return;
+        }
+    }
     if(game_loaded&&regions_ready)rc_client_do_frame(client);else rc_client_idle(client);
     update_tracked(0);
     if(game_loaded&&(tracking_dirty||(read_failures!=reported_read_failures&&clock_ms()-tracking_reported_ms>=1000)))eh_ra_list();
@@ -645,14 +698,15 @@ void eh_ra_reset(void){pending_progress_path[0]=0;if(client){refresh_memory();rc
 int eh_ra_hardcore(void){return client&&rc_client_get_hardcore_enabled(client);}
 
 /* Achievement progress travels with save states, so loading an older state does not confuse the runtime. */
-int eh_ra_save_progress(const char *state_path){
+/* The achievement progress saved beside a state: *out is NULL when there is none (no game signed in), 0 when it
+   could not be read. The caller writes and frees it. */
+int eh_ra_progress_bytes(uint8_t **out,size_t *out_size){
+    *out=NULL;*out_size=0;
     if(!client||!game_loaded)return 1;
     size_t size=rc_client_progress_size(client);if(!size)return 1;
     uint8_t *buffer=malloc(size);if(!buffer)return 0;
-    int ok=rc_client_serialize_progress_sized(client,buffer,size)==RC_OK;
-    char path[4400];snprintf(path,sizeof(path),"%s.achievements",state_path);
-    FILE *f=ok?fopen(path,"wb"):NULL;ok=f&&fwrite(buffer,1,size,f)==size;if(f)fclose(f);
-    free(buffer);return ok;
+    if(rc_client_serialize_progress_sized(client,buffer,size)!=RC_OK){free(buffer);return 0;}
+    *out=buffer;*out_size=size;return 1;
 }
 void eh_ra_load_progress(const char *state_path){
     if(!client||!game_loaded){snprintf(pending_progress_path,sizeof(pending_progress_path),"%s",state_path);return;}
@@ -695,6 +749,16 @@ void eh_ra_list(void){
     if(!regions_ready)memset(&automatic_progress,0,sizeof(automatic_progress));
     overlay_unlock();
     n+=snprintf(json+n,cap-n,"{\"event\":\"ra-list\",\"available\":true,\"tracking\":{\"memoryReady\":%s,\"readFailures\":%u,\"unsupported\":%u,\"state\":\"%s\"},\"achievements\":[",regions_ready?"true":"false",read_failures,unsupported,tracking);
+    /* The sets, each with its own count: the menu's summary is the game's own set, the others are listed apart.
+       The game's own set is the first in rcheevos' list (its id is not always the game's: a file matched through a
+       subset's hash). */
+    rc_client_subset_list_t *subsets=rc_client_create_subset_list(client);
+    const rc_client_game_t *game=rc_client_get_game_info(client);
+    unsigned core_id=subsets&&subsets->num_subsets?subsets->subsets[0]->id:game?game->id:0;
+    /* Which set each achievement belongs to. The progress list's buckets cannot say: its shared buckets (in progress,
+       recently unlocked, challenges) mix sets and carry 0, and a game with one set carries 0 everywhere. The
+       lock-state list has one bucket per set and state; 0 there means the only set, the game's own. */
+    rc_client_achievement_list_t *by_set=rc_client_create_achievement_list(client,RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
     int first=1;
     for(uint32_t b=0;b<list->num_buckets;b++)for(uint32_t i=0;i<list->buckets[b].num_achievements;i++){
         const rc_client_achievement_t *a=list->buckets[b].achievements[i];
@@ -702,9 +766,28 @@ void eh_ra_list(void){
         int active=regions_ready&&a->bucket==RC_CLIENT_ACHIEVEMENT_BUCKET_ACTIVE_CHALLENGE;
         if(!first)json[n++]=',';
         size_t written=achievement_json(json+n,cap-n,a,active);if(!written){if(!first)n--;break;}n+=written;
+        /* Which set it belongs to: the game's own set, or a subset (shiny hunting, bonus...) loaded with it. */
+        unsigned set_id=0;
+        if(by_set)for(uint32_t sb=0;sb<by_set->num_buckets&&!set_id;sb++)for(uint32_t si=0;si<by_set->buckets[sb].num_achievements;si++)
+            if(by_set->buckets[sb].achievements[si]->id==a->id){set_id=by_set->buckets[sb].subset_id?by_set->buckets[sb].subset_id:core_id;break;}
+        if(!set_id)set_id=core_id;
+        if(n>0&&json[n-1]=='}'){n--;n+=snprintf(json+n,cap-n,",\"subset\":%u}",set_id);}
         first=0;
     }
-    snprintf(json+n,cap-n,"]}");
+    n+=snprintf(json+n,cap-n,"]");
+    if(by_set)rc_client_destroy_achievement_list(by_set);
+    if(subsets&&cap-n>256){
+        n+=snprintf(json+n,cap-n,",\"core\":%u,\"subsets\":[",core_id);
+        for(uint32_t s=0;s<subsets->num_subsets&&cap-n>1200;s++){
+            const rc_client_subset_t *set=subsets->subsets[s];rc_client_user_game_summary_t summary;memset(&summary,0,sizeof(summary));
+            rc_client_get_user_subset_summary(client,set->id,&summary);
+            char title[600];json_string(title,sizeof(title),set->title);
+            n+=snprintf(json+n,cap-n,"%s{\"id\":%u,\"title\":%s,\"total\":%u,\"unlocked\":%u}",s?",":"",set->id,title,summary.num_core_achievements,summary.num_unlocked_achievements);
+        }
+        n+=snprintf(json+n,cap-n,"]");
+    }
+    if(subsets)rc_client_destroy_subset_list(subsets);
+    snprintf(json+n,cap-n,"}");
     eh_event(json);free(json);rc_client_destroy_achievement_list(list);update_tracked(1);
 }
 
@@ -714,7 +797,7 @@ void eh_ra_shutdown(void){
     if(regions_ready){rc_libretro_memory_destroy(&regions);regions_ready=0;}
     if(memory_map){free((void*)memory_map->descriptors);free(memory_map);memory_map=NULL;}
     game_loaded=0;regions_dirty=1;tracked_id=0;tracked_json[0]=0;read_failures=reported_read_failures=0;pending_progress_path[0]=0;
-    tracking_dirty=1;tracking_reported_ms=0;
+    tracking_dirty=1;tracking_reported_ms=0;awaiting_memory=0;memory_wait_frames=0;
     memset(memory_pointers,0,sizeof(memory_pointers));memset(memory_sizes,0,sizeof(memory_sizes));
 }
 

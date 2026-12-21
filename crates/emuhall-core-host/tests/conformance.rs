@@ -412,6 +412,43 @@ fn run(core: &str) -> (bool, String) {
         String::from_utf8_lossy(&output.stdout).into_owned(),
     )
 }
+/// The Libretro requests answered since 2026-12-08: performance and frame-time interfaces, option changes by the
+/// engine, throttle and state context, messages, and a picture/timing change while running (refused when it would
+/// outgrow the session's frame buffers). The synthetic engine aborts on any wrong answer.
+#[test]
+fn broader_libretro_requests_answer_as_engines_expect() {
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("demo.ehdemo");
+    fs::write(&rom, b"EMUHALL-DEMO\0original fixture").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_emuhall-core-host"))
+        .args([
+            env!("EH_CORE_API_PROBE"),
+            rom.to_str().unwrap(),
+            dir.path().join("save.srm").to_str().unwrap(),
+            "60",
+            "headless",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Synthetic core: API probe passed (60 frame times"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("picture changed 1"), "{stderr}");
+    assert!(
+        stderr.contains("Engine changed its picture or timing: 128x112, 50.000 fps, 32000 Hz"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Engine message: Synthetic core message"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["frames"], 60);
+    assert_eq!(report["video_frames"], 60);
+}
 #[test]
 fn load_time_layout_overrides_placeholder_geometry_maxima() {
     let (ok, text) = run(env!("EH_CORE_LAYOUT_GEOMETRY"));
@@ -582,13 +619,18 @@ fn engine_inspection_discovers_load_time_options_without_running_frames_or_savin
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(events.last().unwrap()["options"]
+    // The list, then the line that tells the launcher it may end the probe.
+    assert_eq!(events.last().unwrap()["event"], "inspect-done");
+    let properties = &events[events.len() - 2];
+    assert!(properties["options"]
         .as_array()
         .unwrap()
         .iter()
         .any(|option| option["key"] == "melonds_screen_layout1"));
     assert!(!save.exists());
-    assert!(events.iter().all(|event| event["event"] == "properties"));
+    assert!(events[..events.len() - 1]
+        .iter()
+        .all(|event| event["event"] == "properties"));
 }
 
 #[test]
@@ -695,10 +737,9 @@ fn launcher_commands_pause_states_screenshots_and_quit() {
     );
     send("save-state 10");
     assert_eq!(next()["event"], "state-saved");
-    assert_eq!(
-        fs::read(dir.path().join("state10.state.bak")).unwrap(),
-        first_state
-    );
+    // A slot is overwritten in place (states are compressed and no longer keep a full .bak copy).
+    assert!(!first_state.is_empty());
+    assert!(!dir.path().join("state10.state.bak").exists());
     send("load-state 10");
     assert_eq!(
         next(),

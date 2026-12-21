@@ -11,6 +11,24 @@ use std::{
 };
 
 static IDENTITY: OnceLock<Identity> = OnceLock::new();
+/// The session's save-state identity, once the session started.
+pub fn identity() -> Option<&'static Identity> {
+    IDENTITY.get()
+}
+/// File hashes of other builds of the running engine made from the same upstream source, whose states this session
+/// restores (EMUHALL_STATE_SAME_SOURCE, a JSON list from the player). Empty: only this exact build.
+static SAME_SOURCE: OnceLock<Vec<String>> = OnceLock::new();
+fn same_source() -> &'static [String] {
+    SAME_SOURCE.get_or_init(|| {
+        std::env::var("EMUHALL_STATE_SAME_SOURCE")
+            .ok()
+            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|core| core.len() == 64 && core.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    })
+}
 static PROFILES: Mutex<Vec<Profile>> = Mutex::new(Vec::new());
 static HISTORY: OnceLock<Mutex<Timeline>> = OnceLock::new();
 fn history() -> &'static Mutex<Timeline> {
@@ -156,7 +174,7 @@ unsafe extern "C" fn eh_snapshot_size(file: *const c_char) -> usize {
     };
     snapshots::inspect(&file)
         .ok()
-        .filter(|h| h.identity.restores(id))
+        .filter(|h| h.identity.restores_with(id, same_source()))
         .map_or(0, |h| h.size)
 }
 /// 1 when a restorable state was saved under different engine settings: the likely reason an engine refuses it.
@@ -165,8 +183,9 @@ unsafe extern "C" fn eh_snapshot_settings_differ(file: *const c_char) -> i32 {
     let (Some(file), Some(id)) = (path(file), IDENTITY.get()) else {
         return 0;
     };
-    snapshots::inspect(&file)
-        .is_ok_and(|h| h.identity.restores(id) && h.identity.options != id.options) as i32
+    snapshots::inspect(&file).is_ok_and(|h| {
+        h.identity.restores_with(id, same_source()) && h.identity.options != id.options
+    }) as i32
 }
 #[no_mangle]
 unsafe extern "C" fn eh_snapshot_load(
@@ -183,7 +202,12 @@ unsafe extern "C" fn eh_snapshot_load(
     let Some(id) = IDENTITY.get() else {
         return 0;
     };
-    match snapshots::load_into(&file, id, std::slice::from_raw_parts_mut(bytes, capacity)) {
+    match snapshots::load_into_with(
+        &file,
+        id,
+        same_source(),
+        std::slice::from_raw_parts_mut(bytes, capacity),
+    ) {
         Ok(len) => len,
         Err(e) => {
             eprintln!("Snapshot restore: {e}");

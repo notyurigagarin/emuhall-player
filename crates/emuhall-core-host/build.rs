@@ -3,8 +3,25 @@ fn main() {
     let include = "../../third-party/libretro";
     let rcheevos = "../../third-party/rcheevos";
     let sdl3 = "../../third-party/sdl3";
+    // The launcher's own font for the player's overlay text (third-party/stb/EMUHALL-PROVENANCE.md).
+    let font_path = "../../apps/desktop/public/fonts/SairaExtraCondensed-SemiBold.ttf";
+    let font = std::fs::read(font_path).unwrap();
+    let mut font_c = String::from("const unsigned char eh_ui_font[]={");
+    for byte in &font {
+        font_c.push_str(&byte.to_string());
+        font_c.push(',');
+    }
+    font_c.push_str(&format!(
+        "}};\nconst unsigned eh_ui_font_size={};\n",
+        font.len()
+    ));
+    let font_file = PathBuf::from(env::var("OUT_DIR").unwrap()).join("ui_font.c");
+    std::fs::write(&font_file, font_c).unwrap();
+    println!("cargo:rerun-if-changed={font_path}");
     let mut build = cc::Build::new();
     build
+        .file(&font_file)
+        .include("../../third-party/stb")
         .file("native/host.c")
         .file("native/citra_content.c")
         .file("native/desktop.c")
@@ -46,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=native/ra_system.h");
     println!("cargo:rerun-if-changed=native/desktop.c");
     println!("cargo:rerun-if-changed=native/desktop.h");
+    println!("cargo:rerun-if-changed=native/embed_wayland.h");
     println!("cargo:rerun-if-changed=native/runtime.h");
     println!("cargo:rerun-if-changed=native/gamepad.c");
     println!("cargo:rerun-if-changed=native/gamepad.h");
@@ -65,6 +83,11 @@ fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
     if target == "windows" {
         for lib in ["user32", "gdi32", "winmm", "dwmapi", "winhttp", "opengl32"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    } else if target == "android" {
+        // SDL3 is loaded by the activity before the player starts (dlopen finds it); engine contexts come from EGL.
+        for lib in ["dl", "EGL", "log", "m"] {
             println!("cargo:rustc-link-lib={lib}");
         }
     } else if target == "linux" {
@@ -111,7 +134,12 @@ END
             version = env::var("CARGO_PKG_VERSION").unwrap(),
         );
         std::fs::write(&rc, text).unwrap();
-        let windres = compiler.path().parent().unwrap().join("windres.exe");
+        // Cross builds (tools/build-windows-podman.sh) name theirs in EMUHALL_WINDRES.
+        println!("cargo:rerun-if-env-changed=EMUHALL_WINDRES");
+        let windres = env::var_os("EMUHALL_WINDRES").map_or_else(
+            || compiler.path().parent().unwrap().join("windres.exe"),
+            PathBuf::from,
+        );
         assert!(std::process::Command::new(windres)
             .args(["-i"])
             .arg(rc)
@@ -141,6 +169,7 @@ END
         ("hang", "EH_HANG"),
         ("bad_geometry", "EH_BAD_GEOMETRY"),
         ("dir_probe", "EH_DIR_PROBE"),
+        ("api_probe", "EH_API_PROBE"),
         ("gl", "EH_GL"),
         ("nds", "EH_NDS"),
         ("dynamic_save", "EH_DYNAMIC_SAVE"),

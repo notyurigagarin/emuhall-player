@@ -7,6 +7,8 @@ license = "MIT"
 
 [dependencies]
 anyhow.workspace = true
+# Save states are stored deflate-compressed (zlib-rs: pure Rust, already in the lockfile).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

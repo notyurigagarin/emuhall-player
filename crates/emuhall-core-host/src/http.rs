@@ -5,10 +5,11 @@
 //!
 //! Badge images (public, official RetroAchievements pictures) are downloaded the same way, decoded from PNG and scaled
 //! to the overlay's size. Only RetroAchievements' own hosts are contacted for badges.
+#[cfg(not(target_os = "android"))]
+use std::sync::Arc;
 use std::{
     ffi::{c_char, c_int, c_void, CStr},
     io::{Cursor, Read},
-    sync::Arc,
     time::Duration,
 };
 
@@ -37,10 +38,12 @@ fn text(pointer: *const c_char) -> Option<String> {
 }
 
 fn agent(user_agent: &str, timeout: Duration, redirects: u32) -> Option<ureq::Agent> {
-    let tls = native_tls::TlsConnector::new().ok()?;
+    let builder = ureq::AgentBuilder::new();
+    // The system TLS library, except on Android (none for native code; rustls is ureq's default there).
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.tls_connector(Arc::new(native_tls::TlsConnector::new().ok()?));
     Some(
-        ureq::AgentBuilder::new()
-            .tls_connector(Arc::new(tls))
+        builder
             .user_agent(user_agent)
             .timeout_connect(Duration::from_secs(10))
             .timeout(timeout)

@@ -1,5 +1,6 @@
 /* SDL-normalized controllers and isolated local player ports. SDL is loaded at runtime on every desktop OS. */
 #include "gamepad.h"
+#include "desktop.h"
 #include <SDL3/SDL.h>
 #include <string.h>
 #include <stdio.h>
@@ -39,13 +40,14 @@ static void library_close(void *library){dlclose(library);}
     X(Uint8,SDL_GetJoystickHat,(SDL_Joystick*,int)) X(SDL_JoystickID,SDL_GetGamepadID,(SDL_Gamepad*)) \
     X(SDL_JoystickID,SDL_GetJoystickID,(SDL_Joystick*))     X(const char*,SDL_GetGamepadName,(SDL_Gamepad*)) X(const char*,SDL_GetJoystickName,(SDL_Joystick*)) \
     X(SDL_GUID,SDL_GetJoystickGUIDForID,(SDL_JoystickID)) X(void,SDL_GUIDToString,(SDL_GUID,char*,int)) \
-    X(const char*,SDL_GetGamepadSerial,(SDL_Gamepad*)) X(const char*,SDL_GetJoystickSerial,(SDL_Joystick*))
+    X(const char*,SDL_GetGamepadSerial,(SDL_Gamepad*)) X(const char*,SDL_GetJoystickSerial,(SDL_Joystick*)) \
+    X(const char*,SDL_GetError,(void)) X(const char*,SDL_GetJoystickNameForID,(SDL_JoystickID))
 #define DECLARE(ret,name,args) static ret (SDLCALL *p_##name)args;
 SDL_FUNCTIONS(DECLARE)
 enum{MAX_PADS=8};
 static struct{SDL_JoystickID id;SDL_Gamepad *gamepad;SDL_Joystick *joystick;char key[81],name[97];} pads[MAX_PADS];
 static eh_pad ports[4];
-static int rumble_enabled=1;static uint16_t motors[4][2];
+static int rumble_enabled=1,touch_mode;static uint16_t motors[4][2];
 static bool (SDLCALL *rumble_gamepad)(SDL_Gamepad*,Uint16,Uint16,Uint32);
 static bool (SDLCALL *rumble_joystick)(SDL_Joystick*,Uint16,Uint16,Uint32);
 static unsigned gestures;
@@ -56,8 +58,39 @@ extern int eh_controller_assignment(const char*);
 extern void eh_controller_key(const char*,const char*,unsigned,char*,size_t);
 static void refresh_pads(void);
 static void list_devices(void);
+#ifdef __ANDROID__
+/* Controllers as Android reports them to the player's activity (PlayerActivity.kt). SDL's Android joystick driver did
+   not open the owner's Bluetooth Xbox pad: its D-pad (a hat) and sticks never reached the game. Written on the UI
+   thread, read on the emulation thread. */
+#include <jni.h>
+#include <pthread.h>
+static pthread_mutex_t android_lock=PTHREAD_MUTEX_INITIALIZER;
+static struct{int present;eh_pad state;char key[40],name[97];} android_pads[4];
+static int android_changed;
+static void copy_name(char *out,const char *name);
+void eh_android_pad(int slot,int buttons,int lx,int ly,int rx,int ry,int lt,int rt){
+    if(slot<0||slot>=4)return;
+    pthread_mutex_lock(&android_lock);eh_pad *p=&android_pads[slot].state;
+    p->buttons=(uint32_t)buttons&0xffffu;p->guide=(buttons>>16)&1;
+    p->lx=(int16_t)lx;p->ly=(int16_t)ly;p->rx=(int16_t)rx;p->ry=(int16_t)ry;p->lt=(int16_t)lt;p->rt=(int16_t)rt;
+    pthread_mutex_unlock(&android_lock);
+}
+void eh_android_pad_device(void *environment,int slot,void *name_object,int vendor,int product){
+    if(slot<0||slot>=4)return;
+    JNIEnv *env=(JNIEnv*)environment;jstring name=(jstring)name_object;char text[97];copy_name(text,NULL);
+    if(name&&env){const char *utf=(*env)->GetStringUTFChars(env,name,NULL);if(utf){copy_name(text,utf);(*env)->ReleaseStringUTFChars(env,name,utf);}}
+    pthread_mutex_lock(&android_lock);
+    memset(&android_pads[slot],0,sizeof(android_pads[slot]));
+    if(name){android_pads[slot].present=1;snprintf(android_pads[slot].key,sizeof(android_pads[slot].key),"android-%04x%04x:%d",vendor&0xffff,product&0xffff,slot);memcpy(android_pads[slot].name,text,sizeof(text));
+        fprintf(stderr,"Controller connected: %s\n",text);}
+    android_changed=1;pthread_mutex_unlock(&android_lock);
+}
+#endif
 int eh_pad_init(void){
     if(sdl_ready)return 1;
+#ifdef __ANDROID__
+    return 0; /* Controllers come from PlayerActivity (eh_android_pad), not SDL. */
+#endif
     sdl_library=library_open();
     if(sdl_library){int ok=1;
 #define LOAD(ret,name,args) {void *symbol=library_symbol(sdl_library,#name);if(!symbol)ok=0;else memcpy(&p_##name,&symbol,sizeof(p_##name));}
@@ -78,8 +111,16 @@ static void press(eh_pad *out,int button,int down){if(down)out->buttons|=1u<<but
 
 /* Pads SDL has no layout for (unknown generic USB pads): the usual DirectInput order. They can be remapped later. */
 static void read_joystick(SDL_Joystick *j,eh_pad *out){
+#ifdef __ANDROID__
+    /* Android's joystick driver numbers buttons as SDL_GamepadButton (SDL_sysjoystick.c keycode_to_SDL), D-pad
+       keys included. */
+    static const int order[15]={EH_B,EH_A,EH_Y,EH_X,EH_SELECT,-1,EH_START,EH_L3,EH_R3,EH_L,EH_R,EH_UP,EH_DOWN,EH_LEFT,EH_RIGHT};
+    int n=p_SDL_GetNumJoystickButtons(j);for(int i=0;i<n&&i<15;i++)if(order[i]>=0)press(out,order[i],p_SDL_GetJoystickButton(j,i));
+    if(n>5&&p_SDL_GetJoystickButton(j,5))out->guide=1;
+#else
     static const int order[12]={EH_B,EH_A,EH_Y,EH_X,EH_L,EH_R,EH_L2,EH_R2,EH_SELECT,EH_START,EH_L3,EH_R3};
     int n=p_SDL_GetNumJoystickButtons(j);for(int i=0;i<n&&i<12;i++)press(out,order[i],p_SDL_GetJoystickButton(j,i));
+#endif
     if(p_SDL_GetNumJoystickHats(j)>0){Uint8 h=p_SDL_GetJoystickHat(j,0);
         press(out,EH_UP,h&SDL_HAT_UP);press(out,EH_DOWN,h&SDL_HAT_DOWN);press(out,EH_LEFT,h&SDL_HAT_LEFT);press(out,EH_RIGHT,h&SDL_HAT_RIGHT);}
     int axes=p_SDL_GetNumJoystickAxes(j);
@@ -118,8 +159,12 @@ static void refresh_pads(void){
         int known=0,slot=-1;for(int i=0;i<MAX_PADS;i++){if(pads[i].id==ids[n]&&(pads[i].gamepad||pads[i].joystick))known=1;if(slot<0&&!pads[i].gamepad&&!pads[i].joystick)slot=i;}
         if(known||slot<0)continue;
         pads[slot].id=ids[n];
-        if(p_SDL_IsGamepad(ids[n]))pads[slot].gamepad=p_SDL_OpenGamepad(ids[n]);else pads[slot].joystick=p_SDL_OpenJoystick(ids[n]);
-        if(!pads[slot].gamepad&&!pads[slot].joystick){memset(&pads[slot],0,sizeof(pads[slot]));continue;}
+        if(p_SDL_IsGamepad(ids[n]))pads[slot].gamepad=p_SDL_OpenGamepad(ids[n]);
+        if(!pads[slot].gamepad)pads[slot].joystick=p_SDL_OpenJoystick(ids[n]);
+        if(!pads[slot].gamepad&&!pads[slot].joystick){
+            const char *name=p_SDL_GetJoystickNameForID(ids[n]);
+            fprintf(stderr,"Controller %s could not be opened: %s\n",name?name:"(unnamed)",p_SDL_GetError());
+            memset(&pads[slot],0,sizeof(pads[slot]));continue;}
         char guid[33];p_SDL_GUIDToString(p_SDL_GetJoystickGUIDForID(ids[n]),guid,sizeof(guid));
         const char *serial=pads[slot].gamepad?p_SDL_GetGamepadSerial(pads[slot].gamepad):p_SDL_GetJoystickSerial(pads[slot].joystick);
         for(unsigned ordinal=0;ordinal<MAX_PADS;ordinal++){
@@ -156,6 +201,16 @@ static void list_devices(void){
         const char *style=(type==SDL_GAMEPAD_TYPE_PS3||type==SDL_GAMEPAD_TYPE_PS4||type==SDL_GAMEPAD_TYPE_PS5)?"playstation":(type>=SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO&&type<=SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR)?"switch":"xbox";
         printf(",\"known\":%s,\"style\":\"%s\"}",pads[i].gamepad?"true":"false",style);
     }
+#ifdef __ANDROID__
+    {char keys[4][40],names[4][97];int present[4];
+     pthread_mutex_lock(&android_lock);for(int i=0;i<4;i++){present[i]=android_pads[i].present;memcpy(keys[i],android_pads[i].key,40);memcpy(names[i],android_pads[i].name,97);}pthread_mutex_unlock(&android_lock);
+     for(int i=0;i<4;i++)if(present[i]){
+        if(comma++){putchar(',');}printf("{\"id\":");json_text(keys[i]);printf(",\"name\":");json_text(names[i]);
+        int port=eh_controller_assignment(keys[i]);if(port==-2)port=i;
+        printf(",\"player\":");if(port<0)printf("null");else printf("%d",port+1);
+        printf(",\"known\":true,\"style\":\"%s\"}",strstr(names[i],"Sony")||strstr(names[i],"DualSense")||strstr(names[i],"Wireless Controller")?"playstation":strstr(names[i],"Nintendo")||strstr(names[i],"Pro Controller")?"switch":"xbox");
+     }}
+#endif
 #ifdef _WIN32
     if(!sdl_ready&&xinput)for(DWORD n=0;n<4;n++){XINPUT_STATE state;memset(&state,0,sizeof(state));if(xinput(n,&state)!=ERROR_SUCCESS)continue;
         char key[32],name[48];snprintf(key,sizeof(key),"xinput-%u",(unsigned)n);snprintf(name,sizeof(name),"Xbox controller %u",(unsigned)n+1);
@@ -167,7 +222,9 @@ static void list_devices(void){
 }
 void eh_pad_probe(void){if(sdl_ready)for(int i=0;i<8;i++){p_SDL_PumpEvents();refresh_pads();p_SDL_Delay(25);}list_devices();}
 void eh_pad_list(void){if(sdl_ready){p_SDL_PumpEvents();refresh_pads();}list_devices();}
-static void route(const char *key,unsigned automatic,eh_pad value,int *used){gestures|=value.guide?1u:0u;if((value.buttons&((1u<<EH_SELECT)|(1u<<EH_START)))==((1u<<EH_SELECT)|(1u<<EH_START)))gestures|=2u;int port=eh_controller_route(key,automatic,&value);if(port>=0&&port<4&&!used[port]){ports[port]=value;used[port]=1;}}
+void eh_pad_refresh(void){if(sdl_ready)refresh_pads();}
+static void route(const char *key,unsigned automatic,eh_pad value,int *used){gestures|=value.guide?1u:0u;
+    if((value.buttons&0xffffu)==(1u<<EH_SELECT))gestures|=4u; /* Select alone: held, it opens the menu (host.c). */int port=eh_controller_route(key,automatic,&value);if(port>=0&&port<4&&!used[port]){ports[port]=value;used[port]=1;}}
 void eh_pad_read_port(unsigned port,eh_pad *out){if(port<4)*out=ports[port];else memset(out,0,sizeof(*out));}
 void eh_pad_read(eh_pad *out){
     memset(ports,0,sizeof(ports));gestures=0;int used[4]={0};
@@ -197,6 +254,25 @@ void eh_pad_read(eh_pad *out){
         }
     }
 #endif
+#ifdef __ANDROID__
+    /* No controller connected (or the player asked for them): the on-screen controls are player one. */
+    {int any=0;for(int i=0;i<MAX_PADS;i++)if(pads[i].gamepad||pads[i].joystick)any=1;
+     eh_pad copy[4];char keys_of[4][40];int present[4];
+     pthread_mutex_lock(&android_lock);int changed=android_changed;android_changed=0;
+     for(int i=0;i<4;i++){present[i]=android_pads[i].present;copy[i]=android_pads[i].state;memcpy(keys_of[i],android_pads[i].key,40);}
+     pthread_mutex_unlock(&android_lock);
+     if(changed)list_devices();
+     for(int pass=0;pass<2;pass++)for(int i=0;i<4;i++)if(present[i]){
+        any=1;int assignment=eh_controller_assignment(keys_of[i]);if(assignment==-1||(pass==0)!=(assignment>=0))continue;
+        unsigned automatic=(unsigned)i;if(assignment<0&&used[automatic]){for(automatic=0;automatic<4&&used[automatic];automatic++);}
+        eh_pad value=copy[i];press(&value,EH_L2,value.lt>10000);press(&value,EH_R2,value.rt>10000);route(keys_of[i],automatic,value,used);
+     }
+     uint32_t keys=eh_desktop_key_pad();if(keys)any=1;
+     int show=touch_mode==1||(touch_mode==0&&!any);
+     eh_desktop_touch_visible(show);ports[0].buttons|=keys;if(show)ports[0].buttons|=eh_desktop_touch_buttons();
+     /* The touch stick steers player one's left stick while the thumb is on it. */
+     {int16_t sx,sy;if(show&&eh_desktop_touch_stick(&sx,&sy)&&(sx||sy)){ports[0].lx=sx;ports[0].ly=sy;}}{int16_t sx,sy;if(show&&eh_desktop_touch_rstick(&sx,&sy)&&(sx||sy)){ports[0].rx=sx;ports[0].ry=sy;}}}
+#endif
     static unsigned rumble_tick;if(++rumble_tick%10==0)for(unsigned port=0;port<4;port++)if(motors[port][0]||motors[port][1])eh_pad_rumble(port,0,motors[port][0]);
     eh_pad_read_port(0,out);
 }
@@ -214,6 +290,7 @@ int eh_pad_rumble(unsigned port,unsigned effect,uint16_t strength){
     return supported;
 }
 void eh_pad_stop_rumble(void){for(unsigned port=0;port<4;port++)if(motors[port][0]||motors[port][1]){eh_pad_rumble(port,0,0);eh_pad_rumble(port,1,0);}}
+void eh_pad_touch_mode(int mode){touch_mode=mode>=0&&mode<=2?mode:0;}
 void eh_pad_rumble_enabled(int enabled){rumble_enabled=!!enabled;if(!rumble_enabled)eh_pad_stop_rumble();}
 void eh_pad_shutdown(void){
     eh_pad_stop_rumble();
