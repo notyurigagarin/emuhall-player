@@ -16,7 +16,10 @@ void eh_pad_read_port(unsigned port,eh_pad *out);
 void eh_pad_list(void);
 void eh_pad_refresh(void); /* Open newly connected controllers now (SDL reported one). */
 void eh_pad_probe(void);
-unsigned eh_pad_gestures(void); /* Physical Guide (1), Back+Start (2) and Select alone (4), before remapping. */
+unsigned eh_pad_gestures(void); /* Physical Guide (1), Back+Start (2), Select alone (4), Select+L2 (8) and Select+R2 (16), before remapping. */
+void eh_pad_rewind(int on); /* 1: Select+L2 belongs to rewind, not to the game. 2: rewind cannot work now; the press is only noticed. 0: off. */
+void eh_pad_fast(int on); /* Select+R2 belongs to fast forward, not to the game. */
+unsigned eh_pad_combos(const char *key,eh_pad *value); /* One reading of a controller: takes the pairs out of it and returns their gestures. */
 int eh_pad_rumble(unsigned port,unsigned effect,uint16_t strength);
 void eh_pad_rumble_enabled(int enabled);
 /* Android on-screen controls: 0 while no controller is connected, 1 always, 2 never. */

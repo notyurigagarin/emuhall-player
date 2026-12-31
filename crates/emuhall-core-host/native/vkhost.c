@@ -3,8 +3,12 @@
    each finished frame arrives through set_image. With a game window it is copied on the GPU into an image of ours (kept
    for pauses, saves and screenshots) and blitted, scaled, into a swap chain: nothing comes back to the CPU. Without one
    it is read back one frame late, as the OpenGL and Direct3D paths do. The Vulkan loader is opened at run time; only the
-   window surface is platform-specific (Win32 here; Android and desktop Linux add theirs). */
+   window surface is platform-specific, and only Windows has one: Linux and Android hand frames to the window's own
+   renderer (eh_vk_share). */
 #include "vkhost.h"
+#include "desktop.h"
+#include "picture_layout.h"
+#include "present.h"
 #define VK_NO_PROTOTYPES
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -13,6 +17,10 @@
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#endif
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <android/hardware_buffer.h>
 #endif
 #include <vulkan/vulkan.h>
 #include "libretro.h"
@@ -38,7 +46,12 @@
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateBuffer) \
     X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkAllocateMemory) X(vkFreeMemory) \
     X(vkMapMemory) X(vkUnmapMemory) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
-    X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
+    X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateShaderModule) \
+    X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindPipeline) \
+    X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDispatch)
 #define DECLARE(name) static PFN_##name p_##name;
 GLOBAL_FUNCS(DECLARE) INSTANCE_FUNCS(DECLARE) DEVICE_FUNCS(DECLARE)
 #ifdef _WIN32
@@ -89,6 +102,32 @@ static uint32_t *overlay_copy;static unsigned overlay_w,overlay_h,overlay_genera
 static VkBufferImageCopy overlay_runs[MAX_OVERLAY_RUNS],overlay_regions[MAX_OVERLAY_RUNS];static uint32_t overlay_run_count;
 static VkBuffer overlay_buffer[FRAMES];static VkDeviceMemory overlay_memory[FRAMES];static void *overlay_map[FRAMES];
 static VkDeviceSize overlay_size[FRAMES];static unsigned overlay_slot_generation[FRAMES];
+
+/* Linux and Android: frames the window's OpenGL renderer draws itself (eh_vk_share). */
+#if !defined(_WIN32)&&!defined(__APPLE__)
+#define VK_SHARING 1
+static int share_asked;static VkSemaphore share_sem[FRAMES];
+static struct{VkImage image;VkDeviceMemory memory;VkDeviceSize bytes;unsigned w,h;VkFormat holds;unsigned generation;void *buffer;} share[EH_SHARED_SLOTS];
+static int share_next,share_last=-1;static unsigned share_made;
+static PFN_vkGetSemaphoreFdKHR get_semaphore_fd;
+#ifdef __ANDROID__
+#define SHARE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+#define SHARE_FAMILY VK_QUEUE_FAMILY_FOREIGN_EXT
+#define SHARE_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+static const char *const share_extensions[]={VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME};
+static PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_buffer_properties;
+static int (*buffer_allocate)(const AHardwareBuffer_Desc*,AHardwareBuffer**);static void (*buffer_release)(AHardwareBuffer*);
+#else
+#define SHARE_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+#define SHARE_FAMILY VK_QUEUE_FAMILY_EXTERNAL
+#define SHARE_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+static const char *const share_extensions[]={VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
+static PFN_vkGetMemoryFdKHR get_memory_fd;
+#endif
+#define SHARE_EXTENSIONS (sizeof(share_extensions)/sizeof(share_extensions[0]))
+static int share_supported(const VkExtensionProperties *have,uint32_t count);
+static void share_start(void),share_stop(void);
+#endif
 
 static void lock_queue(void *handle){(void)handle;if(!lock_ready)return;
 #ifdef _WIN32
@@ -171,6 +210,8 @@ static int convert(VkFormat format,const uint8_t *src,uint32_t *dst,unsigned w){
     }
 }
 
+#define LOAD_INSTANCE_AS(field,name) {PFN_vkVoidFunction f=get_instance_proc(instance,name);memcpy(&field,&f,sizeof(f));}
+
 int eh_vk_create(void){
     if(device)return 1;
 #ifdef _WIN32
@@ -234,10 +275,18 @@ int eh_vk_create(void){
     if(best<0){fprintf(stderr,"Vulkan: no graphics card supports Vulkan 1.1\n");return 0;}
     gpu=gpus[best];
     {uint32_t n=0;p_vkEnumerateDeviceExtensionProperties(gpu,NULL,&n,NULL);VkExtensionProperties *d=calloc(n?n:1,sizeof(*d));
-     if(d){p_vkEnumerateDeviceExtensionProperties(gpu,NULL,&n,d);for(uint32_t i=0;i<n;i++)if(!strcmp(d[i].extensionName,VK_KHR_SWAPCHAIN_EXTENSION_NAME))has_swapchain_extension=1;free(d);}}
+     if(d){p_vkEnumerateDeviceExtensionProperties(gpu,NULL,&n,d);for(uint32_t i=0;i<n;i++)if(!strcmp(d[i].extensionName,VK_KHR_SWAPCHAIN_EXTENSION_NAME))has_swapchain_extension=1;
+#ifdef VK_SHARING
+      share_asked=!getenv("EMUHALL_READ_FRAMES")&&share_supported(d,n);
+#endif
+      free(d);}}
     /* Static: engines keep this list and read it again later (PCEE2 checks it whenever PCSX2 reopens its graphics). */
-    static const char *device_extensions[1];unsigned device_extension_count=0;
+    static const char *device_extensions[4];unsigned device_extension_count=0;
     if(has_surface_extension&&has_swapchain_extension)device_extensions[device_extension_count++]=VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#ifdef VK_SHARING
+    if(share_asked)for(unsigned i=0;i<SHARE_EXTENSIONS;i++)device_extensions[device_extension_count++]=share_extensions[i];
+    VkPhysicalDevice asked_gpu=gpu;
+#endif
     if(negotiation&&negotiation->create_device){
         /* The engine makes the device with what it needs plus what we ask for. */
         struct retro_vulkan_context context;memset(&context,0,sizeof(context));
@@ -264,6 +313,10 @@ int eh_vk_create(void){
     InitializeCriticalSection(&queue_lock);
 #endif
     lock_ready=1;
+#ifdef VK_SHARING
+    if(share_asked&&gpu!=asked_gpu)share_asked=0; /* the engine chose another card than the one asked about */
+    if(share_asked)share_start();
+#endif
     VkCommandPoolCreateInfo pci;memset(&pci,0,sizeof(pci));pci.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;pci.queueFamilyIndex=queue_family;
     if(p_vkCreateCommandPool(device,&pci,NULL,&pool)!=VK_SUCCESS)return 0;
@@ -365,12 +418,137 @@ static void overlay_record(VkCommandBuffer c,VkImage target,int x,int y){
     barrier(c,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
     p_vkCmdCopyBufferToImage(c,overlay_buffer[slot],target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,overlay_run_count,overlay_regions);
 }
+/* Clean pixels and FSR in the game window (upscale.comp, embedded as upscale_spv.h): compute passes that enlarge our copy
+   of the frame into a picture of the shown size, which is then copied to the window. Made the first time one of them is
+   chosen; if the graphics card refuses, the picture stays smooth until the game ends. */
+static const uint32_t upscale_spv[]=
+#include "upscale_spv.h"
+;
+struct up_picture{VkImage image;VkDeviceMemory memory;VkImageView view;unsigned w,h;};
+static struct{VkDescriptorSetLayout set_layout;VkPipelineLayout layout;VkDescriptorPool sets;VkDescriptorSet set[FRAMES][2];
+    VkPipeline pipeline[3];VkSampler nearest,linear;struct up_picture picture[2];int ready;} up;
+static int up_failed;static VkImageView last_view;
+static void up_picture_free(struct up_picture *p){
+    if(p->view){p_vkDestroyImageView(device,p->view,NULL);}
+    if(p->image){p_vkDestroyImage(device,p->image,NULL);}
+    if(p->memory){p_vkFreeMemory(device,p->memory,NULL);}
+    memset(p,0,sizeof(*p));
+}
+/* The device must be idle. */
+static void up_close(void){
+    for(int i=0;i<2;i++)up_picture_free(&up.picture[i]);
+    for(int i=0;i<3;i++)if(up.pipeline[i]){p_vkDestroyPipeline(device,up.pipeline[i],NULL);}
+    if(up.sets){p_vkDestroyDescriptorPool(device,up.sets,NULL);}
+    if(up.layout){p_vkDestroyPipelineLayout(device,up.layout,NULL);}
+    if(up.set_layout){p_vkDestroyDescriptorSetLayout(device,up.set_layout,NULL);}
+    if(up.nearest){p_vkDestroySampler(device,up.nearest,NULL);}
+    if(up.linear){p_vkDestroySampler(device,up.linear,NULL);}
+    memset(&up,0,sizeof(up));
+}
+static int up_view(VkImage from,VkFormat format,VkImageView *view){
+    VkImageViewCreateInfo ci;memset(&ci,0,sizeof(ci));ci.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;ci.image=from;ci.viewType=VK_IMAGE_VIEW_TYPE_2D;
+    ci.format=format;ci.subresourceRange.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;ci.subresourceRange.levelCount=1;ci.subresourceRange.layerCount=1;
+    if(p_vkCreateImageView(device,&ci,NULL,view)==VK_SUCCESS)return 1;
+    *view=VK_NULL_HANDLE;return 0;
+}
+static int up_open(void){
+    uint32_t families=0;p_vkGetPhysicalDeviceQueueFamilyProperties(gpu,&families,NULL);
+    VkQueueFamilyProperties fam[16];if(families>16)families=16;p_vkGetPhysicalDeviceQueueFamilyProperties(gpu,&families,fam);
+    if(queue_family>=families||!(fam[queue_family].queueFlags&VK_QUEUE_COMPUTE_BIT))return 0;
+    VkSamplerCreateInfo sampler;memset(&sampler,0,sizeof(sampler));sampler.sType=VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler.addressModeU=sampler.addressModeV=sampler.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if(p_vkCreateSampler(device,&sampler,NULL,&up.nearest)!=VK_SUCCESS){up.nearest=VK_NULL_HANDLE;return 0;}
+    sampler.magFilter=sampler.minFilter=VK_FILTER_LINEAR;
+    if(p_vkCreateSampler(device,&sampler,NULL,&up.linear)!=VK_SUCCESS){up.linear=VK_NULL_HANDLE;return 0;}
+    VkDescriptorSetLayoutBinding bindings[2];memset(bindings,0,sizeof(bindings));
+    for(uint32_t i=0;i<2;i++){bindings[i].binding=i;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
+    bindings[0].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;bindings[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    VkDescriptorSetLayoutCreateInfo sl;memset(&sl,0,sizeof(sl));sl.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;sl.bindingCount=2;sl.pBindings=bindings;
+    if(p_vkCreateDescriptorSetLayout(device,&sl,NULL,&up.set_layout)!=VK_SUCCESS){up.set_layout=VK_NULL_HANDLE;return 0;}
+    VkPushConstantRange sizes={VK_SHADER_STAGE_COMPUTE_BIT,0,16};
+    VkPipelineLayoutCreateInfo pl;memset(&pl,0,sizeof(pl));pl.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl.setLayoutCount=1;pl.pSetLayouts=&up.set_layout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&sizes;
+    if(p_vkCreatePipelineLayout(device,&pl,NULL,&up.layout)!=VK_SUCCESS){up.layout=VK_NULL_HANDLE;return 0;}
+    VkDescriptorPoolSize kinds[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,FRAMES*2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,FRAMES*2}};
+    VkDescriptorPoolCreateInfo dp;memset(&dp,0,sizeof(dp));dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;dp.maxSets=FRAMES*2;dp.poolSizeCount=2;dp.pPoolSizes=kinds;
+    if(p_vkCreateDescriptorPool(device,&dp,NULL,&up.sets)!=VK_SUCCESS){up.sets=VK_NULL_HANDLE;return 0;}
+    VkDescriptorSetLayout layouts[FRAMES*2];for(int i=0;i<FRAMES*2;i++)layouts[i]=up.set_layout;
+    VkDescriptorSetAllocateInfo da;memset(&da,0,sizeof(da));da.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;da.descriptorPool=up.sets;da.descriptorSetCount=FRAMES*2;da.pSetLayouts=layouts;
+    if(p_vkAllocateDescriptorSets(device,&da,&up.set[0][0])!=VK_SUCCESS)return 0;
+    VkShaderModuleCreateInfo sm;memset(&sm,0,sizeof(sm));sm.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;sm.codeSize=sizeof(upscale_spv);sm.pCode=upscale_spv;
+    VkShaderModule module;if(p_vkCreateShaderModule(device,&sm,NULL,&module)!=VK_SUCCESS)return 0;
+    int ok=1;
+    for(int32_t mode=0;mode<3&&ok;mode++){
+        VkSpecializationMapEntry entry={0,0,sizeof(mode)};VkSpecializationInfo special={1,&entry,sizeof(mode),&mode};
+        VkComputePipelineCreateInfo cp;memset(&cp,0,sizeof(cp));cp.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cp.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=module;
+        cp.stage.pName="main";cp.stage.pSpecializationInfo=&special;cp.layout=up.layout;
+        if(p_vkCreateComputePipelines(device,VK_NULL_HANDLE,1,&cp,NULL,&up.pipeline[mode])!=VK_SUCCESS){up.pipeline[mode]=VK_NULL_HANDLE;ok=0;}
+    }
+    p_vkDestroyShaderModule(device,module,NULL);
+    return up.ready=ok;
+}
+static int up_picture_size(struct up_picture *p,unsigned w,unsigned h){
+    if(p->image&&p->w==w&&p->h==h)return 1;
+    if(p->image&&queue_idle()!=VK_SUCCESS)return 0;
+    up_picture_free(p);
+    VkImageCreateInfo ci;memset(&ci,0,sizeof(ci));ci.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;ci.imageType=VK_IMAGE_TYPE_2D;
+    ci.format=VK_FORMAT_R8G8B8A8_UNORM;ci.extent.width=w;ci.extent.height=h;ci.extent.depth=1;ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if(p_vkCreateImage(device,&ci,NULL,&p->image)!=VK_SUCCESS){p->image=VK_NULL_HANDLE;return 0;}
+    VkMemoryRequirements req;p_vkGetImageMemoryRequirements(device,p->image,&req);
+    int type=memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);if(type<0)type=memory_type(req.memoryTypeBits,0);
+    VkMemoryAllocateInfo ai;memset(&ai,0,sizeof(ai));ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;ai.memoryTypeIndex=(uint32_t)type;
+    if(type<0||p_vkAllocateMemory(device,&ai,NULL,&p->memory)!=VK_SUCCESS){p->memory=VK_NULL_HANDLE;up_picture_free(p);return 0;}
+    if(p_vkBindImageMemory(device,p->image,p->memory,0)!=VK_SUCCESS||!up_view(p->image,VK_FORMAT_R8G8B8A8_UNORM,&p->view)){up_picture_free(p);return 0;}
+    p->w=w;p->h=h;return 1;
+}
+/* One pass from a readable picture into `to`, whose old content is dropped; leaves `to` in GENERAL. */
+static void up_pass(VkCommandBuffer c,int pass,int mode,VkImageView from,VkImageLayout from_layout,unsigned w,unsigned h,struct up_picture *to){
+    VkDescriptorImageInfo in={mode==0?up.linear:up.nearest,from,from_layout},out={VK_NULL_HANDLE,to->view,VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2];memset(writes,0,sizeof(writes));
+    /* This frame's sets are free: begin_frame waited for the last frame that used them. */
+    for(uint32_t i=0;i<2;i++){writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;writes[i].dstSet=up.set[frame][pass];writes[i].dstBinding=i;writes[i].descriptorCount=1;}
+    writes[0].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;writes[0].pImageInfo=&in;
+    writes[1].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;writes[1].pImageInfo=&out;
+    p_vkUpdateDescriptorSets(device,2,writes,0,NULL);
+    barrier(c,to->image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    float sizes[4]={(float)w,(float)h,(float)to->w,(float)to->h};
+    p_vkCmdBindPipeline(c,VK_PIPELINE_BIND_POINT_COMPUTE,up.pipeline[mode]);
+    p_vkCmdBindDescriptorSets(c,VK_PIPELINE_BIND_POINT_COMPUTE,up.layout,0,1,&up.set[frame][pass],0,NULL);
+    p_vkCmdPushConstants(c,up.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(sizes),sizes);
+    p_vkCmdDispatch(c,(to->w+7)/8,(to->h+7)/8,1);
+}
+/* Records the enlargement of `last` (in TRANSFER_SRC, and left so) to dw x dh. The result is ready to be copied from, in
+   TRANSFER_SRC; NULL: draw `last` smooth instead. */
+static VkImage up_record(VkCommandBuffer c,int scale,unsigned dw,unsigned dh){
+    if(up_failed||!dw||!dh)return VK_NULL_HANDLE;
+    /* FSR enlarges; a picture already as large as its place is only made smaller, which the smooth scaling does. */
+    if(scale==EH_SCALE_FSR&&(dw<=last_w||dh<=last_h))return VK_NULL_HANDLE;
+    int fsr=scale==EH_SCALE_FSR;
+    if((!up.ready&&!up_open())||(!last_view&&!up_view(last,last_format,&last_view))||!up_picture_size(&up.picture[0],dw,dh)||(fsr&&!up_picture_size(&up.picture[1],dw,dh))){
+        up_failed=1;if(!lost&&queue_idle()==VK_SUCCESS)up_close();
+        fprintf(stderr,"Vulkan: the picture could not be enlarged on the graphics card; it is shown smooth\n");return VK_NULL_HANDLE;
+    }
+    struct up_picture *done=&up.picture[0];
+    barrier(c,last,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    up_pass(c,0,fsr?1:0,last_view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,last_w,last_h,done);
+    barrier(c,last,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,0,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if(fsr){
+        barrier(c,done->image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        up_pass(c,1,2,done->view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,dw,dh,&up.picture[1]);
+        done=&up.picture[1];
+    }
+    barrier(c,done->image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    return done->image;
+}
 static int ensure_last(unsigned w,unsigned h,VkFormat format){
     if(last&&last_w==w&&last_h==h&&last_format==format)return 1;
-    if(last){if(queue_idle()!=VK_SUCCESS)return 0;p_vkDestroyImage(device,last,NULL);p_vkFreeMemory(device,last_memory,NULL);last=VK_NULL_HANDLE;}
+    if(last){if(queue_idle()!=VK_SUCCESS)return 0;if(last_view){p_vkDestroyImageView(device,last_view,NULL);last_view=VK_NULL_HANDLE;}p_vkDestroyImage(device,last,NULL);p_vkFreeMemory(device,last_memory,NULL);last=VK_NULL_HANDLE;}
     VkImageCreateInfo ci;memset(&ci,0,sizeof(ci));ci.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;ci.imageType=VK_IMAGE_TYPE_2D;
     ci.format=format;ci.extent.width=w;ci.extent.height=h;ci.extent.depth=1;ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;
     ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+    if(surface)ci.usage|=VK_IMAGE_USAGE_SAMPLED_BIT; /* read by up_record */
     if(p_vkCreateImage(device,&ci,NULL,&last)!=VK_SUCCESS){last=VK_NULL_HANDLE;return 0;}
     VkMemoryRequirements req;p_vkGetImageMemoryRequirements(device,last,&req);
     int type=memory_type(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);if(type<0)type=memory_type(req.memoryTypeBits,0);
@@ -433,6 +611,172 @@ int eh_vk_read(unsigned width,unsigned height,uint32_t *out,unsigned *out_w,unsi
     return got;
 }
 
+#ifdef VK_SHARING
+/* The frame just drawn, copied on the graphics card into one of three images the window's OpenGL renderer opens as
+   textures (desktop.c): memory shared by file descriptor on Linux, a hardware buffer on Android. A fence travels each
+   way, so the window waits for the copy on the card and a copy never lands in a picture still being drawn. Without the
+   extensions, or on another card than the window's, frames are read back (eh_vk_read). */
+static int share_supported(const VkExtensionProperties *have,uint32_t count){
+    for(unsigned n=0;n<SHARE_EXTENSIONS;n++){
+        uint32_t i=0;while(i<count&&strcmp(have[i].extensionName,share_extensions[n]))i++;
+        if(i==count){fprintf(stderr,"Vulkan: no %s; frames are read back\n",share_extensions[n]);return 0;}
+    }
+    PFN_vkGetPhysicalDeviceExternalSemaphoreProperties semaphores;LOAD_INSTANCE_AS(semaphores,"vkGetPhysicalDeviceExternalSemaphoreProperties");
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 images;LOAD_INSTANCE_AS(images,"vkGetPhysicalDeviceImageFormatProperties2");
+    if(!semaphores||!images)return 0;
+    VkPhysicalDeviceExternalSemaphoreInfo si;memset(&si,0,sizeof(si));si.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;si.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    VkExternalSemaphoreProperties sp;memset(&sp,0,sizeof(sp));sp.sType=VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;semaphores(gpu,&si,&sp);
+    VkPhysicalDeviceExternalImageFormatInfo ei;memset(&ei,0,sizeof(ei));ei.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;ei.handleType=SHARE_HANDLE;
+    VkPhysicalDeviceImageFormatInfo2 fi;memset(&fi,0,sizeof(fi));fi.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;fi.pNext=&ei;
+    fi.format=VK_FORMAT_R8G8B8A8_UNORM;fi.type=VK_IMAGE_TYPE_2D;fi.tiling=VK_IMAGE_TILING_OPTIMAL;fi.usage=SHARE_USAGE;
+    VkExternalImageFormatProperties ep;memset(&ep,0,sizeof(ep));ep.sType=VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+    VkImageFormatProperties2 fp;memset(&fp,0,sizeof(fp));fp.sType=VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;fp.pNext=&ep;
+    VkResult r=images(gpu,&fi,&fp);
+#ifdef __ANDROID__
+    VkExternalMemoryFeatureFlags need=VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+#else
+    VkExternalMemoryFeatureFlags need=VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+#endif
+    if(!(sp.externalSemaphoreFeatures&VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT)||r!=VK_SUCCESS||(ep.externalMemoryProperties.externalMemoryFeatures&need)!=need){
+        fprintf(stderr,"Vulkan: this driver cannot share pictures with OpenGL; frames are read back\n");return 0;
+    }
+    return 1;
+}
+/* A picture changes sides: given to OpenGL (`give`), or taken back by Vulkan to be read (eh_vk_capture). */
+static void share_hand(VkCommandBuffer c,VkImage img,VkImageLayout from,int give){
+    VkImageMemoryBarrier b;memset(&b,0,sizeof(b));b.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.srcAccessMask=give?VK_ACCESS_TRANSFER_WRITE_BIT:0;b.dstAccessMask=give?0:VK_ACCESS_TRANSFER_READ_BIT;b.oldLayout=from;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex=give?queue_family:SHARE_FAMILY;b.dstQueueFamilyIndex=give?SHARE_FAMILY:queue_family;b.image=img;
+    b.subresourceRange.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;b.subresourceRange.levelCount=1;b.subresourceRange.layerCount=1;
+    p_vkCmdPipelineBarrier(c,give?VK_PIPELINE_STAGE_TRANSFER_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,give?VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT:VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&b);
+}
+static void share_start(void){
+#define LOAD_DEVICE_AS(field,name) {PFN_vkVoidFunction f=p_vkGetDeviceProcAddr(device,name);memcpy(&field,&f,sizeof(f));}
+    LOAD_DEVICE_AS(get_semaphore_fd,"vkGetSemaphoreFdKHR")
+    int ok=get_semaphore_fd!=NULL;
+#ifdef __ANDROID__
+    LOAD_DEVICE_AS(get_buffer_properties,"vkGetAndroidHardwareBufferPropertiesANDROID")
+    void *native=dlopen("libnativewindow.so",RTLD_NOW),*f=native?dlsym(native,"AHardwareBuffer_allocate"):NULL,*g=native?dlsym(native,"AHardwareBuffer_release"):NULL;
+    memcpy(&buffer_allocate,&f,sizeof(f));memcpy(&buffer_release,&g,sizeof(g));
+    ok=ok&&get_buffer_properties&&buffer_allocate&&buffer_release;
+#else
+    LOAD_DEVICE_AS(get_memory_fd,"vkGetMemoryFdKHR")
+    ok=ok&&get_memory_fd;
+#endif
+    for(int i=0;i<FRAMES&&ok;i++){
+        VkExportSemaphoreCreateInfo ei;memset(&ei,0,sizeof(ei));ei.sType=VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;ei.handleTypes=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        VkSemaphoreCreateInfo ci;memset(&ci,0,sizeof(ci));ci.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;ci.pNext=&ei;
+        if(p_vkCreateSemaphore(device,&ci,NULL,&share_sem[i])!=VK_SUCCESS){share_sem[i]=VK_NULL_HANDLE;ok=0;}
+    }
+    if(!ok){share_asked=0;fprintf(stderr,"Vulkan: this driver cannot share pictures with OpenGL; frames are read back\n");}
+}
+static void share_free(int slot){
+    if(share[slot].image)p_vkDestroyImage(device,share[slot].image,NULL);
+    if(share[slot].memory)p_vkFreeMemory(device,share[slot].memory,NULL);
+#ifdef __ANDROID__
+    if(share[slot].buffer)buffer_release(share[slot].buffer);
+#endif
+    memset(&share[slot],0,sizeof(share[slot]));
+    if(share_last==slot)share_last=-1;
+}
+static void share_stop(void){
+    for(int i=0;i<EH_SHARED_SLOTS;i++)share_free(i);
+    for(int i=0;i<FRAMES;i++)if(share_sem[i]){p_vkDestroySemaphore(device,share_sem[i],NULL);share_sem[i]=VK_NULL_HANDLE;}
+    share_asked=0;share_next=0;share_last=-1;
+}
+static int share_make(int slot,unsigned w,unsigned h){
+    if(share[slot].image&&share[slot].w==w&&share[slot].h==h)return 1;
+    if(queue_idle()!=VK_SUCCESS)return 0;
+    share_free(slot);
+    VkExternalMemoryImageCreateInfo ei;memset(&ei,0,sizeof(ei));ei.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;ei.handleTypes=SHARE_HANDLE;
+    VkImageCreateInfo ci;memset(&ci,0,sizeof(ci));ci.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;ci.pNext=&ei;ci.imageType=VK_IMAGE_TYPE_2D;
+    ci.format=VK_FORMAT_R8G8B8A8_UNORM;ci.extent.width=w;ci.extent.height=h;ci.extent.depth=1;ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=SHARE_USAGE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+    if(p_vkCreateImage(device,&ci,NULL,&share[slot].image)!=VK_SUCCESS){share[slot].image=VK_NULL_HANDLE;return 0;}
+    VkMemoryDedicatedAllocateInfo di;memset(&di,0,sizeof(di));di.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;di.image=share[slot].image;
+    VkMemoryAllocateInfo ai;memset(&ai,0,sizeof(ai));ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    uint32_t types;
+#ifdef __ANDROID__
+    AHardwareBuffer_Desc want;memset(&want,0,sizeof(want));want.width=w;want.height=h;want.layers=1;want.format=AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    want.usage=AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE|AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;AHardwareBuffer *made=NULL;
+    if(buffer_allocate(&want,&made)||!made){share_free(slot);return 0;}
+    share[slot].buffer=made;
+    VkAndroidHardwareBufferPropertiesANDROID bp;memset(&bp,0,sizeof(bp));bp.sType=VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
+    if(get_buffer_properties(device,made,&bp)!=VK_SUCCESS){share_free(slot);return 0;}
+    VkImportAndroidHardwareBufferInfoANDROID ii;memset(&ii,0,sizeof(ii));ii.sType=VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;ii.buffer=made;
+    di.pNext=&ii;types=bp.memoryTypeBits;ai.allocationSize=bp.allocationSize;
+#else
+    VkMemoryRequirements req;p_vkGetImageMemoryRequirements(device,share[slot].image,&req);
+    VkExportMemoryAllocateInfo xi;memset(&xi,0,sizeof(xi));xi.sType=VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;xi.handleTypes=SHARE_HANDLE;
+    di.pNext=&xi;types=req.memoryTypeBits;ai.allocationSize=req.size;
+#endif
+    int type=memory_type(types,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);if(type<0)type=memory_type(types,0);
+    ai.pNext=&di;ai.memoryTypeIndex=(uint32_t)type;
+    if(type<0||p_vkAllocateMemory(device,&ai,NULL,&share[slot].memory)!=VK_SUCCESS){share[slot].memory=VK_NULL_HANDLE;share_free(slot);return 0;}
+    if(p_vkBindImageMemory(device,share[slot].image,share[slot].memory,0)!=VK_SUCCESS){share_free(slot);return 0;}
+    share[slot].bytes=ai.allocationSize;share[slot].w=w;share[slot].h=h;share[slot].generation=++share_made;
+    return 1;
+}
+int eh_vk_can_share(void){return device&&!lost&&share_asked;}
+int eh_vk_share(unsigned width,unsigned height,eh_shared_frame *out){
+    if(!eh_vk_can_share()||!width||!height)return -1;
+    if(!have_image)return 0;
+    VkFormat format=image.create_info.format;int swap=0,raw=1;
+    switch(format){
+    case VK_FORMAT_R8G8B8A8_UNORM:case VK_FORMAT_R8G8B8A8_SRGB:case VK_FORMAT_A8B8G8R8_UNORM_PACK32:break;
+    case VK_FORMAT_B8G8R8A8_UNORM:case VK_FORMAT_B8G8R8A8_SRGB:swap=1;break; /* copied as it is; the shader exchanges red and blue */
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:raw=0;break;
+    default:return -1;
+    }
+    int slot=share_next;
+    eh_desktop_vulkan_idle(slot); /* the window may still be drawing from it */
+    if(!share_make(slot,width,height)||!begin_frame())return -1;
+    have_image=0;
+    VkCommandBuffer c=cmd[frame];VkImage src=image.create_info.image,dst=share[slot].image;
+    barrier(c,src,image.image_layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    barrier(c,dst,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if(raw){
+        VkImageCopy region;memset(&region,0,sizeof(region));region.srcSubresource.aspectMask=region.dstSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
+        region.srcSubresource.layerCount=region.dstSubresource.layerCount=1;region.extent.width=width;region.extent.height=height;region.extent.depth=1;
+        p_vkCmdCopyImage(c,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
+    }else{
+        VkImageBlit blit;memset(&blit,0,sizeof(blit));blit.srcSubresource.aspectMask=blit.dstSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount=blit.dstSubresource.layerCount=1;blit.srcOffsets[1].x=blit.dstOffsets[1].x=(int32_t)width;blit.srcOffsets[1].y=blit.dstOffsets[1].y=(int32_t)height;
+        blit.srcOffsets[1].z=blit.dstOffsets[1].z=1;p_vkCmdBlitImage(c,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
+    }
+    barrier(c,src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,image.image_layout,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    /* Handed to OpenGL: released to the other side, whose waiting on the fence makes it visible there. */
+    share_hand(c,dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1);
+    if(!end_frame(VK_NULL_HANDLE,share_sem[frame]))return -1;
+    VkSemaphoreGetFdInfoKHR gi;memset(&gi,0,sizeof(gi));gi.sType=VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;gi.semaphore=share_sem[frame];gi.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    int fence_fd=-1;VkResult r=get_semaphore_fd(device,&gi,&fence_fd);
+    frame=(frame+1)%FRAMES;
+    if(r!=VK_SUCCESS){fprintf(stderr,"Vulkan: no fence for the window (%d)\n",(int)r);share_asked=0;return -1;}
+    share[slot].holds=raw?format:VK_FORMAT_R8G8B8A8_UNORM;
+    eh_desktop_share_unused(out); /* the frame this one replaces, if the window never drew it */
+    memset(out,0,sizeof(*out));out->vulkan=1;out->swap=swap;out->fence=fence_fd+1; /* -1: already finished */
+    out->width=width;out->height=height;out->slot=slot;out->generation=share[slot].generation;out->image=share[slot].buffer;
+    share_last=slot;share_next=(slot+1)%EH_SHARED_SLOTS;return 1;
+}
+#ifndef __ANDROID__
+int eh_vk_share_memory(int slot,uint64_t *bytes){
+    if(!device||lost||!share[slot].memory)return -1;
+    VkMemoryGetFdInfoKHR gi;memset(&gi,0,sizeof(gi));gi.sType=VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;gi.memory=share[slot].memory;gi.handleType=SHARE_HANDLE;
+    int fd=-1;if(get_memory_fd(device,&gi,&fd)!=VK_SUCCESS)return -1;
+    *bytes=share[slot].bytes;return fd;
+}
+int eh_vk_share_card(unsigned char card[16],unsigned char driver[16]){
+    PFN_vkGetPhysicalDeviceProperties2 properties;LOAD_INSTANCE_AS(properties,"vkGetPhysicalDeviceProperties2");if(!properties)return 0;
+    VkPhysicalDeviceIDProperties id;memset(&id,0,sizeof(id));id.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 p;memset(&p,0,sizeof(p));p.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;p.pNext=&id;properties(gpu,&p);
+    memcpy(card,id.deviceUUID,16);memcpy(driver,id.driverUUID,16);return 1;
+}
+#endif
+#else
+int eh_vk_can_share(void){return 0;}
+int eh_vk_share(unsigned width,unsigned height,eh_shared_frame *out){(void)width;(void)height;(void)out;return -1;}
+#endif
+
 static void destroy_chain(void){
     if(chain){p_vkDestroySwapchainKHR(device,chain,NULL);chain=VK_NULL_HANDLE;}
     chain_count=0;
@@ -462,7 +806,7 @@ int eh_vk_present_attach(void *win){
     sci.hinstance=GetModuleHandleW(NULL);sci.hwnd=window;
     if(!p_vkCreateWin32SurfaceKHR||p_vkCreateWin32SurfaceKHR(instance,&sci,NULL,&surface)!=VK_SUCCESS){surface=VK_NULL_HANDLE;return 0;}
 #else
-    return 0; /* Desktop Linux and Android add their surfaces here. */
+    return 0; /* Linux and Android: eh_vk_share. */
 #endif
     VkBool32 supported=VK_FALSE;p_vkGetPhysicalDeviceSurfaceSupportKHR(gpu,queue_family,surface,&supported);
     if(!supported){fprintf(stderr,"Vulkan: the engine's queue cannot show frames; they are copied instead\n");p_vkDestroySurfaceKHR(instance,surface,NULL);surface=VK_NULL_HANDLE;return 0;}
@@ -481,7 +825,9 @@ int eh_vk_present_attach(void *win){
     fprintf(stderr,"Vulkan: frames are shown on the graphics card (%s)\n",chain_mode==VK_PRESENT_MODE_MAILBOX_KHR?"mailbox":chain_mode==VK_PRESENT_MODE_IMMEDIATE_KHR?"immediate":"fifo");
     return 1;
 }
-int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale,const uint32_t *overlay,unsigned overlay_width,unsigned overlay_height,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h){
+static int hold;
+void eh_vk_hold(int on){hold=on;}
+int eh_vk_present(unsigned frame_w,unsigned frame_h,float aspect,int scale,int integer_scale,const uint32_t *overlay,unsigned overlay_width,unsigned overlay_height,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h){
     if(lost)return -1;
     if(!overlay){if(overlay_run_count){overlay_run_count=0;overlay_generation++;}}
     else if(overlay_changed||overlay_width!=overlay_w||overlay_height!=overlay_h)overlay_take(overlay,overlay_width,overlay_height);
@@ -501,6 +847,12 @@ int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale
         if(!chain)return 1;
     }
     if(!begin_frame())return -1;
+    if(hold){
+        /* A frame the limiter leaves out: kept for captures, not shown. */
+        record_copy_to_last(cmd[frame],frame_w,frame_h);
+        if(!end_frame(VK_NULL_HANDLE,VK_NULL_HANDLE))return -1;
+        frame=(frame+1)%FRAMES;return 1;
+    }
     uint32_t index=0;VkResult r=p_vkAcquireNextImageKHR(device,chain,100000000ull,acquired[frame],VK_NULL_HANDLE,&index);
     if(r==VK_ERROR_OUT_OF_DATE_KHR||r==VK_TIMEOUT||r==VK_NOT_READY){
         /* Keep the engine's frame (for captures) and try the window again next frame. */
@@ -514,9 +866,7 @@ int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale
     VkCommandBuffer c=cmd[frame];
     record_copy_to_last(c,frame_w,frame_h);
     /* Letterboxed exactly like the CPU path (present_frame in host.c). */
-    int dw=(int)chain_extent.width,dh=(int)((long long)dw*frame_h/frame_w);
-    if(dh>(int)chain_extent.height){dh=(int)chain_extent.height;dw=(int)((long long)dh*frame_w/frame_h);}
-    if(integer_scale){int sx=(int)(chain_extent.width/frame_w),sy=(int)(chain_extent.height/frame_h),s=sx<sy?sx:sy;if(s>=1){dw=(int)frame_w*s;dh=(int)frame_h*s;}}
+    int dw,dh;eh_picture_fit(chain_extent.width,chain_extent.height,frame_w,frame_h,aspect,integer_scale,&dw,&dh);
     int x=((int)chain_extent.width-dw)/2,y=((int)chain_extent.height-dh)/2;*view_x=x;*view_y=y;*view_w=dw;*view_h=dh;
     VkImage target=chain_images[index];
     barrier(c,target,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -528,7 +878,9 @@ int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale
     blit.srcSubresource.aspectMask=blit.dstSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;blit.srcSubresource.layerCount=blit.dstSubresource.layerCount=1;
     blit.srcOffsets[1].x=(int32_t)frame_w;blit.srcOffsets[1].y=(int32_t)frame_h;blit.srcOffsets[1].z=1;
     blit.dstOffsets[0].x=x;blit.dstOffsets[0].y=y;blit.dstOffsets[1].x=x+dw;blit.dstOffsets[1].y=y+dh;blit.dstOffsets[1].z=1;
-    p_vkCmdBlitImage(c,last,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,smooth?VK_FILTER_LINEAR:VK_FILTER_NEAREST);
+    VkImage enlarged=scale>EH_SCALE_SMOOTH&&dw>0&&dh>0?up_record(c,scale,(unsigned)dw,(unsigned)dh):VK_NULL_HANDLE;
+    if(enlarged){blit.srcOffsets[1].x=dw;blit.srcOffsets[1].y=dh;}
+    p_vkCmdBlitImage(c,enlarged?enlarged:last,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,scale!=EH_SCALE_SHARP&&!enlarged?VK_FILTER_LINEAR:VK_FILTER_NEAREST);
     /* The overlay is drawn for the picture size of the previous frames; it shows once it matches this one. */
     if(overlay&&overlay_w==(unsigned)dw&&overlay_h==(unsigned)dh)overlay_record(c,target,x,y);
     barrier(c,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -542,8 +894,15 @@ int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale
     return 1;
 }
 int eh_vk_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){
-    if(lost||!device||!last||!last_valid)return 0;
-    VkDeviceSize size=(VkDeviceSize)last_w*last_h*4;VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;void *map=NULL;int ok=0;
+    if(lost||!device)return 0;
+    VkImage from=last;unsigned w=last_w,h=last_h;VkFormat holds=last_format;VkImageLayout layout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+#ifdef VK_SHARING
+    if(share_last>=0){from=share[share_last].image;w=share[share_last].w;h=share[share_last].h;holds=share[share_last].holds;layout=VK_IMAGE_LAYOUT_GENERAL;}
+    else
+#endif
+    if(!last_valid)return 0;
+    if(!from)return 0;
+    VkDeviceSize size=(VkDeviceSize)w*h*4;VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;void *map=NULL;int ok=0;
     VkBufferCreateInfo bci;memset(&bci,0,sizeof(bci));bci.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bci.size=size;bci.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if(p_vkCreateBuffer(device,&bci,NULL,&buffer)!=VK_SUCCESS)return 0;
     VkMemoryRequirements req;p_vkGetBufferMemoryRequirements(device,buffer,&req);
@@ -556,21 +915,27 @@ int eh_vk_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){
         VkCommandBufferBeginInfo bi;memset(&bi,0,sizeof(bi));bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         p_vkBeginCommandBuffer(c,&bi);
         VkBufferImageCopy region;memset(&region,0,sizeof(region));region.imageSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;region.imageSubresource.layerCount=1;
-        region.imageExtent.width=last_w;region.imageExtent.height=last_h;region.imageExtent.depth=1;
-        p_vkCmdCopyImageToBuffer(c,last,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&region);
+        region.imageExtent.width=w;region.imageExtent.height=h;region.imageExtent.depth=1;
+#ifdef VK_SHARING
+        if(layout==VK_IMAGE_LAYOUT_GENERAL)share_hand(c,from,layout,0);
+#endif
+        p_vkCmdCopyImageToBuffer(c,from,layout,buffer,1,&region);
+#ifdef VK_SHARING
+        if(layout==VK_IMAGE_LAYOUT_GENERAL)share_hand(c,from,layout,1); /* the window may draw it again */
+#endif
         p_vkEndCommandBuffer(c);
         VkSubmitInfo si;memset(&si,0,sizeof(si));si.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;si.commandBufferCount=1;si.pCommandBuffers=&c;
         lock_queue(NULL);VkResult r=p_vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE);unlock_queue(NULL);
         if(r==VK_SUCCESS)r=queue_idle();else device_failed(r,"screenshot");
         if(r==VK_SUCCESS&&p_vkMapMemory(device,memory,0,VK_WHOLE_SIZE,0,&map)==VK_SUCCESS){
-            ok=1;for(unsigned y=0;y<last_h&&ok;y++){ok=convert(last_format,(const uint8_t*)map+(size_t)y*last_w*4,out+(size_t)y*last_w,last_w);}
+            ok=1;for(unsigned y=0;y<h&&ok;y++){ok=convert(holds,(const uint8_t*)map+(size_t)y*w*4,out+(size_t)y*w,w);}
             p_vkUnmapMemory(device,memory);
         }
         p_vkFreeCommandBuffers(device,pool,1,&c);
     }
     if(memory){p_vkFreeMemory(device,memory,NULL);}
     p_vkDestroyBuffer(device,buffer,NULL);
-    if(ok){*out_w=last_w;*out_h=last_h;}
+    if(ok){*out_w=w;*out_h=h;}
     return ok;
 }
 int eh_vk_lost(void){return lost;}
@@ -584,7 +949,12 @@ void eh_vk_destroy(void){
         queue_idle();
         destroy_chain();
         if(surface){p_vkDestroySurfaceKHR(instance,surface,NULL);surface=VK_NULL_HANDLE;}
+        up_close();
+        if(last_view){p_vkDestroyImageView(device,last_view,NULL);last_view=VK_NULL_HANDLE;}
         if(last){p_vkDestroyImage(device,last,NULL);p_vkFreeMemory(device,last_memory,NULL);last=VK_NULL_HANDLE;}
+#ifdef VK_SHARING
+        share_stop();
+#endif
         for(int i=0;i<FRAMES;i++){
             if(readback[i]){p_vkUnmapMemory(device,readback_memory[i]);p_vkDestroyBuffer(device,readback[i],NULL);p_vkFreeMemory(device,readback_memory[i],NULL);readback[i]=VK_NULL_HANDLE;}
             readback_size[i]=0;readback_pending[i]=0;submitted[i]=0;
@@ -600,7 +970,7 @@ void eh_vk_destroy(void){
         p_vkDestroyDevice(device,NULL);device=VK_NULL_HANDLE;
     }
     if(instance){p_vkDestroyInstance(instance,NULL);instance=VK_NULL_HANDLE;}
-    have_image=0;frame=0;negotiation=NULL;
+    have_image=0;frame=0;up_failed=0;negotiation=NULL;
     /* The loader stays loaded: the engine may keep function pointers until it is unloaded. */
 }
 

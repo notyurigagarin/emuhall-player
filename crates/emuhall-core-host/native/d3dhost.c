@@ -9,6 +9,7 @@
    all of them ship with Windows 10 and 11. */
 #include "d3dhost.h"
 #include "picture_layout.h"
+#include "present.h"
 #ifdef _WIN32
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -266,16 +267,58 @@ static void d12_destroy(void){
    own, swapped in and out, so the engine's cached bindings are untouched. */
 static HWND p_window;static IDXGISwapChain1 *p_chain;static ID3D11RenderTargetView *p_rtv;static UINT p_w,p_h;
 static ID3D11Device1 *p_dev1;static ID3D11DeviceContext1 *p_ctx1;static ID3DDeviceContextState *p_state;
-static ID3D11VertexShader *p_vs;static ID3D11PixelShader *p_ps,*p_ps_overlay;
-static ID3D11SamplerState *p_point,*p_linear;static ID3D11BlendState *p_blend;
+static ID3D11PixelShader *p_ps_overlay;static ID3D11BlendState *p_blend;
 static ID3D11Texture2D *p_last;static ID3D11ShaderResourceView *p_last_srv;static unsigned p_last_w,p_last_h;static DXGI_FORMAT p_last_format;
 static ID3D11Texture2D *p_overlay;static ID3D11ShaderResourceView *p_overlay_srv;static unsigned p_overlay_w,p_overlay_h;static int p_overlay_valid;
+/* The same scaling as present.c (its GLSL, in HLSL): clean pixels, and FSR 1 in two passes, EASU then RCAS.
+   `size` is the texture's and `outsize` the drawn picture's, in pixels.
+   EASU and RCAS: Copyright (c) 2021 Advanced Micro Devices, Inc., MIT licence, rewritten from ffx_fsr1.h (licence:
+   third-party/notices/FSR1-LICENSE.txt, also in the packages' notices). */
 static const char present_hlsl[]=
-    "Texture2D t:register(t0);SamplerState s:register(s0);"
-    "struct V{float4 p:SV_Position;float2 u:TEXCOORD0;};"
-    "V vs(uint i:SV_VertexID){V o;float2 q=float2((i<<1)&2,i&2);o.p=float4(q*float2(2,-2)+float2(-1,1),0,1);o.u=q;return o;}"
-    "float4 ps(V i):SV_Target{return float4(t.Sample(s,i.u).rgb,1);}"
-    "float4 ps_overlay(V i):SV_Target{return t.Sample(s,i.u);}";
+    "Texture2D t:register(t0);SamplerState s:register(s0);cbuffer sizes:register(b0){float2 size;float2 outsize;};\n"
+    "struct V{float4 p:SV_Position;float2 u:TEXCOORD0;};\n"
+    "V vs(uint i:SV_VertexID){V o;float2 q=float2((i<<1)&2,i&2);o.p=float4(q*float2(2,-2)+float2(-1,1),0,1);o.u=q;return o;}\n"
+    "float3 tap(float2 p){return t.SampleLevel(s,p,0).rgb;}\n"
+    "float3 cell(float2 c){return tap((c+0.5)/size);}\n"
+    "float4 ps(V i):SV_Target{return float4(tap(i.u),1);}\n"
+    "float4 ps_overlay(V i):SV_Target{return t.SampleLevel(s,i.u,0);}\n"
+    "float4 ps_clean(V i):SV_Target{\n"
+    " float2 ratio=max(outsize/size,1.0);float2 at=i.u*size;float2 c=floor(at);float2 f=at-c-0.5;float2 flatpart=0.5-0.5/ratio;\n"
+    " f=(f-clamp(f,-flatpart,flatpart))*ratio+0.5;return float4(tap((c+f)/size),1);}\n"
+    "float4 ps_rcas(V i):SV_Target{\n"
+    " float2 d=1.0/size;float3 b=tap(i.u-float2(0,d.y));float3 l=tap(i.u-float2(d.x,0));float3 e=tap(i.u);float3 r=tap(i.u+float2(d.x,0));float3 h=tap(i.u+float2(0,d.y));\n"
+    " float3 low=min(min(b,l),min(r,h));float3 high=max(max(b,l),max(r,h));\n"
+    " float3 hitlow=min(low,e)/max(4.0*high,0.0001);float3 hithigh=(1.0-max(high,e))/min(4.0*low-4.0,-0.0001);\n"
+    " float3 lobes=max(-hitlow,hithigh);float lobe=max(-0.1875,min(max(lobes.r,max(lobes.g,lobes.b)),0.0))*0.87;\n"
+    " return float4(saturate(((b+l+r+h)*lobe+e)/(4.0*lobe+1.0)),1);}\n"
+    "float luma(float3 c){return c.b*0.5+c.r*0.5+c.g;}\n"
+    "void corner_shape(inout float2 dir,inout float len,float w,float a,float b,float c,float d,float e){\n"
+    " float dc=d-c;float cb=c-b;float lx=max(abs(dc),abs(cb));float dx=d-b;lx=saturate(abs(dx)/max(lx,0.0001));dir.x+=dx*w;len+=lx*lx*w;\n"
+    " float ec=e-c;float ca=c-a;float ly=max(abs(ec),abs(ca));float dy=e-a;ly=saturate(abs(dy)/max(ly,0.0001));dir.y+=dy*w;len+=ly*ly*w;}\n"
+    "void add(inout float3 sum,inout float weight,float2 off,float2 dir,float2 len,float lob,float clp,float3 c){\n"
+    " float2 v=float2(dot(off,dir),dot(off,float2(-dir.y,dir.x)))*len;float d2=min(dot(v,v),clp);\n"
+    " float wb=0.4*d2-1.0;float wa=lob*d2-1.0;wb*=wb;wa*=wa;wb=1.5625*wb-0.5625;float w=wb*wa;sum+=c*w;weight+=w;}\n"
+    "float4 ps_easu(V v):SV_Target{\n"
+    " float2 pp=v.u*size-0.5;float2 fp=floor(pp);pp-=fp;\n"
+    " float3 b=cell(fp+float2(0,-1));float3 c=cell(fp+float2(1,-1));\n"
+    " float3 e=cell(fp+float2(-1,0));float3 f=cell(fp);float3 g=cell(fp+float2(1,0));float3 h=cell(fp+float2(2,0));\n"
+    " float3 i=cell(fp+float2(-1,1));float3 j=cell(fp+float2(0,1));float3 k=cell(fp+float2(1,1));float3 l=cell(fp+float2(2,1));\n"
+    " float3 n=cell(fp+float2(0,2));float3 o=cell(fp+float2(1,2));\n"
+    " float bl=luma(b);float cl=luma(c);float el=luma(e);float fl=luma(f);float gl=luma(g);float hl=luma(h);\n"
+    " float il=luma(i);float jl=luma(j);float kl=luma(k);float ll=luma(l);float nl=luma(n);float ol=luma(o);\n"
+    " float2 dir=float2(0,0);float len=0.0;\n"
+    " corner_shape(dir,len,(1.0-pp.x)*(1.0-pp.y),bl,el,fl,gl,jl);corner_shape(dir,len,pp.x*(1.0-pp.y),cl,fl,gl,hl,kl);\n"
+    " corner_shape(dir,len,(1.0-pp.x)*pp.y,fl,il,jl,kl,nl);corner_shape(dir,len,pp.x*pp.y,gl,jl,kl,ll,ol);\n"
+    " float d2=dot(dir,dir);if(d2<0.000030517578)dir=float2(1,0);else dir/=sqrt(d2);\n"
+    " len*=0.5;len*=len;float stretch=dot(dir,dir)/max(abs(dir.x),abs(dir.y));float2 len2=float2(1.0+(stretch-1.0)*len,1.0-0.5*len);\n"
+    " float lob=0.5-0.29*len;float clp=1.0/lob;float3 sum=float3(0,0,0);float weight=0.0;\n"
+    " add(sum,weight,float2(0,-1)-pp,dir,len2,lob,clp,b);add(sum,weight,float2(1,-1)-pp,dir,len2,lob,clp,c);\n"
+    " add(sum,weight,float2(-1,1)-pp,dir,len2,lob,clp,i);add(sum,weight,float2(0,1)-pp,dir,len2,lob,clp,j);\n"
+    " add(sum,weight,-pp,dir,len2,lob,clp,f);add(sum,weight,float2(-1,0)-pp,dir,len2,lob,clp,e);\n"
+    " add(sum,weight,float2(1,1)-pp,dir,len2,lob,clp,k);add(sum,weight,float2(2,1)-pp,dir,len2,lob,clp,l);\n"
+    " add(sum,weight,float2(2,0)-pp,dir,len2,lob,clp,h);add(sum,weight,float2(1,0)-pp,dir,len2,lob,clp,g);\n"
+    " add(sum,weight,float2(1,2)-pp,dir,len2,lob,clp,o);add(sum,weight,float2(0,2)-pp,dir,len2,lob,clp,n);\n"
+    " float3 low=min(min(f,g),min(j,k));float3 high=max(max(f,g),max(j,k));return float4(min(high,max(low,sum/weight)),1);}\n";
 
 static ID3DBlob *compile_shader(const char *entry,const char *target){
     pD3DCompile compile=shader_compiler();ID3DBlob *code=NULL,*errors=NULL;
@@ -286,6 +329,85 @@ static ID3DBlob *compile_shader(const char *entry,const char *target){
     if(errors){ID3D10Blob_Release(errors);}
     return code;
 }
+static ID3D11PixelShader *pixel_shader(ID3D11Device *device,const char *entry){
+    ID3DBlob *code=compile_shader(entry,"ps_4_0");ID3D11PixelShader *shader=NULL;if(!code)return NULL;
+    if(FAILED(ID3D11Device_CreatePixelShader(device,ID3D10Blob_GetBufferPointer(code),ID3D10Blob_GetBufferSize(code),NULL,&shader)))shader=NULL;
+    ID3D10Blob_Release(code);return shader;
+}
+/* A picture drawn into and then read by the next pass. */
+struct drawn{ID3D11Texture2D *texture;ID3D11ShaderResourceView *srv;ID3D11RenderTargetView *rtv;unsigned w,h;};
+static void drawn_free(struct drawn *d){
+    if(d->rtv){ID3D11RenderTargetView_Release(d->rtv);}
+    if(d->srv){ID3D11ShaderResourceView_Release(d->srv);}
+    if(d->texture){ID3D11Texture2D_Release(d->texture);}
+    memset(d,0,sizeof(*d));
+}
+static int drawn_size(ID3D11Device *device,struct drawn *d,unsigned w,unsigned h){
+    if(d->texture&&d->w==w&&d->h==h)return 1;
+    drawn_free(d);
+    D3D11_TEXTURE2D_DESC desc;memset(&desc,0,sizeof(desc));desc.Width=w;desc.Height=h;desc.MipLevels=1;desc.ArraySize=1;
+    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+    if(FAILED(ID3D11Device_CreateTexture2D(device,&desc,NULL,&d->texture))){d->texture=NULL;return 0;}
+    if(FAILED(ID3D11Device_CreateShaderResourceView(device,(ID3D11Resource*)d->texture,NULL,&d->srv))){d->srv=NULL;drawn_free(d);return 0;}
+    if(FAILED(ID3D11Device_CreateRenderTargetView(device,(ID3D11Resource*)d->texture,NULL,&d->rtv))){d->rtv=NULL;drawn_free(d);return 0;}
+    d->w=w;d->h=h;return 1;
+}
+/* What draws a picture at another size, on one device. The shaders of clean pixels and FSR are compiled when first asked
+   for; one this graphics card refuses is not tried again, and the picture is drawn smooth. */
+struct scaler{ID3D11VertexShader *vs;ID3D11PixelShader *plain,*clean,*easu,*rcas;int clean_refused,fsr_refused;ID3D11SamplerState *point,*linear;ID3D11Buffer *sizes;struct drawn between;};
+static void scaler_close(struct scaler *k){
+    drawn_free(&k->between);
+    if(k->sizes){ID3D11Buffer_Release(k->sizes);}
+    if(k->point){ID3D11SamplerState_Release(k->point);}
+    if(k->linear){ID3D11SamplerState_Release(k->linear);}
+    if(k->rcas){ID3D11PixelShader_Release(k->rcas);}
+    if(k->easu){ID3D11PixelShader_Release(k->easu);}
+    if(k->clean){ID3D11PixelShader_Release(k->clean);}
+    if(k->plain){ID3D11PixelShader_Release(k->plain);}
+    if(k->vs){ID3D11VertexShader_Release(k->vs);}
+    memset(k,0,sizeof(*k));
+}
+static int scaler_open(ID3D11Device *device,struct scaler *k){
+    memset(k,0,sizeof(*k));
+    ID3DBlob *code=compile_shader("vs","vs_4_0");if(!code)return 0;
+    int ok=SUCCEEDED(ID3D11Device_CreateVertexShader(device,ID3D10Blob_GetBufferPointer(code),ID3D10Blob_GetBufferSize(code),NULL,&k->vs));
+    ID3D10Blob_Release(code);
+    ok=ok&&(k->plain=pixel_shader(device,"ps"))!=NULL;
+    D3D11_SAMPLER_DESC sampler;memset(&sampler,0,sizeof(sampler));
+    sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sampler.MaxLOD=D3D11_FLOAT32_MAX;sampler.ComparisonFunc=D3D11_COMPARISON_NEVER;
+    sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;ok=ok&&SUCCEEDED(ID3D11Device_CreateSamplerState(device,&sampler,&k->point));
+    sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;ok=ok&&SUCCEEDED(ID3D11Device_CreateSamplerState(device,&sampler,&k->linear));
+    D3D11_BUFFER_DESC buffer;memset(&buffer,0,sizeof(buffer));buffer.ByteWidth=16;buffer.Usage=D3D11_USAGE_DEFAULT;buffer.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+    ok=ok&&SUCCEEDED(ID3D11Device_CreateBuffer(device,&buffer,NULL,&k->sizes));
+    if(!ok)scaler_close(k);
+    return ok;
+}
+static void scaler_pass(ID3D11DeviceContext *ctx,struct scaler *k,ID3D11PixelShader *shader,ID3D11SamplerState *sampler,ID3D11ShaderResourceView *picture,unsigned w,unsigned h,ID3D11RenderTargetView *target,int x,int y,int dw,int dh){
+    float sizes[4]={(float)w,(float)h,(float)dw,(float)dh};ID3D11DeviceContext_UpdateSubresource(ctx,(ID3D11Resource*)k->sizes,0,NULL,sizes,0,0);
+    /* The target first: a picture still bound as one cannot be read. */
+    ID3D11DeviceContext_OMSetRenderTargets(ctx,1,&target,NULL);
+    ID3D11DeviceContext_PSSetShader(ctx,shader,NULL,0);ID3D11DeviceContext_PSSetConstantBuffers(ctx,0,1,&k->sizes);
+    ID3D11DeviceContext_PSSetSamplers(ctx,0,1,&sampler);ID3D11DeviceContext_PSSetShaderResources(ctx,0,1,&picture);
+    D3D11_VIEWPORT viewport={(FLOAT)x,(FLOAT)y,(FLOAT)dw,(FLOAT)dh,0.0f,1.0f};ID3D11DeviceContext_RSSetViewports(ctx,1,&viewport);
+    ID3D11DeviceContext_Draw(ctx,3,0);
+    ID3D11ShaderResourceView *none=NULL;ID3D11DeviceContext_PSSetShaderResources(ctx,0,1,&none);
+}
+/* Draws the picture into part of a target, scaled as display.smoothing says (EH_SCALE_*). */
+static void scaler_draw(ID3D11Device *device,ID3D11DeviceContext *ctx,struct scaler *k,int scale,ID3D11ShaderResourceView *picture,unsigned w,unsigned h,ID3D11RenderTargetView *target,int x,int y,int dw,int dh){
+    ID3D11DeviceContext_IASetInputLayout(ctx,NULL);ID3D11DeviceContext_IASetPrimitiveTopology(ctx,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_VSSetShader(ctx,k->vs,NULL,0);ID3D11DeviceContext_OMSetBlendState(ctx,NULL,NULL,0xffffffff);
+    if(scale==EH_SCALE_CLEAN&&!k->clean&&!k->clean_refused){k->clean=pixel_shader(device,"ps_clean");k->clean_refused=!k->clean;}
+    /* FSR enlarges; a picture already as large as its place is only made smaller, which the smooth scaling does. */
+    if(scale==EH_SCALE_FSR&&((unsigned)dw<=w||(unsigned)dh<=h))scale=EH_SCALE_SMOOTH;
+    if(scale==EH_SCALE_FSR&&!k->rcas&&!k->fsr_refused){
+        k->easu=pixel_shader(device,"ps_easu");k->rcas=k->easu?pixel_shader(device,"ps_rcas"):NULL;k->fsr_refused=!k->rcas;
+    }
+    if((scale==EH_SCALE_CLEAN&&!k->clean)||(scale==EH_SCALE_FSR&&(!k->rcas||!drawn_size(device,&k->between,(unsigned)dw,(unsigned)dh))))scale=EH_SCALE_SMOOTH;
+    if(scale==EH_SCALE_FSR){
+        scaler_pass(ctx,k,k->easu,k->point,picture,w,h,k->between.rtv,0,0,dw,dh);
+        scaler_pass(ctx,k,k->rcas,k->point,k->between.srv,(unsigned)dw,(unsigned)dh,target,x,y,dw,dh);
+    }else scaler_pass(ctx,k,scale==EH_SCALE_CLEAN?k->clean:k->plain,scale==EH_SCALE_SHARP?k->point:k->linear,picture,w,h,target,x,y,dw,dh);
+}
 static DXGI_FORMAT typed(DXGI_FORMAT format){
     switch(format){
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -295,6 +417,7 @@ static DXGI_FORMAT typed(DXGI_FORMAT format){
     default:return format;
     }
 }
+static struct scaler p_scaler;
 void eh_d3d_present_detach(void){
     if(p_overlay_srv){ID3D11ShaderResourceView_Release(p_overlay_srv);}p_overlay_srv=NULL;
     if(p_overlay){ID3D11Texture2D_Release(p_overlay);}p_overlay=NULL;p_overlay_w=p_overlay_h=0;p_overlay_valid=0;
@@ -304,11 +427,8 @@ void eh_d3d_present_detach(void){
     if(p_chain){IDXGISwapChain1_Release(p_chain);}p_chain=NULL;p_w=p_h=0;
     if(p_state){ID3DDeviceContextState_Release(p_state);}p_state=NULL;
     if(p_blend){ID3D11BlendState_Release(p_blend);}p_blend=NULL;
-    if(p_point){ID3D11SamplerState_Release(p_point);}p_point=NULL;
-    if(p_linear){ID3D11SamplerState_Release(p_linear);}p_linear=NULL;
+    scaler_close(&p_scaler);
     if(p_ps_overlay){ID3D11PixelShader_Release(p_ps_overlay);}p_ps_overlay=NULL;
-    if(p_ps){ID3D11PixelShader_Release(p_ps);}p_ps=NULL;
-    if(p_vs){ID3D11VertexShader_Release(p_vs);}p_vs=NULL;
     if(p_ctx1){ID3D11DeviceContext1_Release(p_ctx1);}p_ctx1=NULL;
     if(p_dev1){ID3D11Device1_Release(p_dev1);}p_dev1=NULL;
     p_window=NULL;
@@ -334,16 +454,7 @@ int eh_d3d_present_attach(void *hwnd){
     if(SUCCEEDED(hr)){IDXGIFactory2_MakeWindowAssociation(factory,(HWND)hwnd,DXGI_MWA_NO_ALT_ENTER|DXGI_MWA_NO_WINDOW_CHANGES);}
     IDXGIFactory2_Release(factory);
     if(FAILED(hr)){fprintf(stderr,"Direct3D 11: no swap chain for the game window (0x%08lx); frames are copied instead\n",(unsigned long)hr);eh_d3d_present_detach();return 0;}
-    ID3DBlob *vs=compile_shader("vs","vs_4_0"),*ps=compile_shader("ps","ps_4_0"),*po=compile_shader("ps_overlay","ps_4_0");
-    int ok=vs&&ps&&po
-        &&SUCCEEDED(ID3D11Device_CreateVertexShader(d11,ID3D10Blob_GetBufferPointer(vs),ID3D10Blob_GetBufferSize(vs),NULL,&p_vs))
-        &&SUCCEEDED(ID3D11Device_CreatePixelShader(d11,ID3D10Blob_GetBufferPointer(ps),ID3D10Blob_GetBufferSize(ps),NULL,&p_ps))
-        &&SUCCEEDED(ID3D11Device_CreatePixelShader(d11,ID3D10Blob_GetBufferPointer(po),ID3D10Blob_GetBufferSize(po),NULL,&p_ps_overlay));
-    if(vs){ID3D10Blob_Release(vs);}if(ps){ID3D10Blob_Release(ps);}if(po){ID3D10Blob_Release(po);}
-    D3D11_SAMPLER_DESC sampler;memset(&sampler,0,sizeof(sampler));
-    sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sampler.MaxLOD=D3D11_FLOAT32_MAX;sampler.ComparisonFunc=D3D11_COMPARISON_NEVER;
-    sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;ok=ok&&SUCCEEDED(ID3D11Device_CreateSamplerState(d11,&sampler,&p_point));
-    sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;ok=ok&&SUCCEEDED(ID3D11Device_CreateSamplerState(d11,&sampler,&p_linear));
+    int ok=scaler_open(d11,&p_scaler)&&(p_ps_overlay=pixel_shader(d11,"ps_overlay"))!=NULL;
     D3D11_BLEND_DESC blend;memset(&blend,0,sizeof(blend));
     blend.RenderTarget[0].BlendEnable=TRUE;blend.RenderTarget[0].SrcBlend=D3D11_BLEND_SRC_ALPHA;blend.RenderTarget[0].DestBlend=D3D11_BLEND_INV_SRC_ALPHA;
     blend.RenderTarget[0].BlendOp=D3D11_BLEND_OP_ADD;blend.RenderTarget[0].SrcBlendAlpha=D3D11_BLEND_ONE;blend.RenderTarget[0].DestBlendAlpha=D3D11_BLEND_ZERO;
@@ -356,7 +467,9 @@ int eh_d3d_present_attach(void *hwnd){
     fprintf(stderr,"Direct3D 11: frames are shown on the graphics card\n");
     return 1;
 }
-int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int smooth,int integer_scale,
+static int p_hold;
+void eh_d3d_hold(int on){p_hold=on;}
+int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int scale,int integer_scale,
                    const uint32_t *overlay,unsigned overlay_w,unsigned overlay_h,int overlay_changed,
                    int *view_x,int *view_y,int *view_w,int *view_h){
     if(!p_chain)return 0;
@@ -389,6 +502,8 @@ int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int s
         ID3D11ShaderResourceView_Release(view);
     }
     if(!p_last_srv)return 1;
+    /* A frame the limiter leaves out: kept for captures, not shown. */
+    if(p_hold){if(overlay_changed)p_overlay_valid=0;return 1;}
     RECT client;GetClientRect(p_window,&client);UINT cw=(UINT)client.right,ch=(UINT)client.bottom;
     if(!cw||!ch)return 1;
     if(cw!=p_w||ch!=p_h||!p_rtv){
@@ -415,11 +530,7 @@ int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int s
     ID3DDeviceContextState *previous=NULL;ID3D11DeviceContext1_SwapDeviceContextState(p_ctx1,p_state,&previous);
     ID3D11DeviceContext *ctx=d11_ctx;static const float black[4]={0,0,0,1};
     ID3D11DeviceContext_OMSetRenderTargets(ctx,1,&p_rtv,NULL);ID3D11DeviceContext_ClearRenderTargetView(ctx,p_rtv,black);
-    ID3D11DeviceContext_IASetInputLayout(ctx,NULL);ID3D11DeviceContext_IASetPrimitiveTopology(ctx,D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_VSSetShader(ctx,p_vs,NULL,0);ID3D11DeviceContext_PSSetShader(ctx,p_ps,NULL,0);
-    ID3D11DeviceContext_PSSetSamplers(ctx,0,1,smooth?&p_linear:&p_point);ID3D11DeviceContext_PSSetShaderResources(ctx,0,1,&p_last_srv);
-    D3D11_VIEWPORT viewport={(FLOAT)x,(FLOAT)y,(FLOAT)dw,(FLOAT)dh,0.0f,1.0f};ID3D11DeviceContext_RSSetViewports(ctx,1,&viewport);
-    ID3D11DeviceContext_OMSetBlendState(ctx,NULL,NULL,0xffffffff);ID3D11DeviceContext_Draw(ctx,3,0);
+    scaler_draw(d11,ctx,&p_scaler,scale,p_last_srv,p_last_w,p_last_h,p_rtv,x,y,dw,dh);
     if(!overlay)p_overlay_valid=0;
     else if(overlay_changed||!p_overlay_valid){
         if(!p_overlay||p_overlay_w!=overlay_w||p_overlay_h!=overlay_h){
@@ -441,7 +552,7 @@ int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int s
         }
     }
     if(p_overlay_valid&&p_overlay_w==(unsigned)dw&&p_overlay_h==(unsigned)dh){
-        ID3D11DeviceContext_PSSetShader(ctx,p_ps_overlay,NULL,0);ID3D11DeviceContext_PSSetSamplers(ctx,0,1,&p_point);
+        ID3D11DeviceContext_PSSetShader(ctx,p_ps_overlay,NULL,0);ID3D11DeviceContext_PSSetSamplers(ctx,0,1,&p_scaler.point);
         ID3D11DeviceContext_PSSetShaderResources(ctx,0,1,&p_overlay_srv);ID3D11DeviceContext_OMSetBlendState(ctx,p_blend,NULL,0xffffffff);
         ID3D11DeviceContext_Draw(ctx,3,0);
     }
@@ -467,6 +578,71 @@ int eh_d3d_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){
     return ok;
 }
 
+/* --- pictures of engines that draw on the CPU ------------------------------------------------------------- */
+/* The Windows player shows those with GDI, which only knows sharp and smooth. For clean pixels and FSR the picture goes
+   to the graphics card, is enlarged there and comes back at the window's size, on a device of its own: the engine may be
+   using another on its own thread. Calls are made one at a time (host.c's paint_lock). `slot`: 0 the game window, 1 the
+   detached DS screen, each with its own sizes. */
+static ID3D11Device *s_dev;static ID3D11DeviceContext *s_ctx;static struct scaler s_scaler;static int s_failed;
+static struct enlarged{ID3D11Texture2D *source;ID3D11ShaderResourceView *view;unsigned w,h;struct drawn target;ID3D11Texture2D *staging;} s_slots[2];
+static ID3D11Texture2D *s_mapped;
+void eh_d3d_scale_done(void){if(s_mapped)ID3D11DeviceContext_Unmap(s_ctx,(ID3D11Resource*)s_mapped,0);s_mapped=NULL;}
+void eh_d3d_scale_close(void){
+    eh_d3d_scale_done();
+    if(s_ctx){ID3D11DeviceContext_ClearState(s_ctx);}
+    for(int i=0;i<2;i++){
+        struct enlarged *e=&s_slots[i];drawn_free(&e->target);
+        if(e->view){ID3D11ShaderResourceView_Release(e->view);}
+        if(e->source){ID3D11Texture2D_Release(e->source);}
+        if(e->staging){ID3D11Texture2D_Release(e->staging);}
+        memset(e,0,sizeof(*e));
+    }
+    scaler_close(&s_scaler);
+    if(s_ctx){ID3D11DeviceContext_Release(s_ctx);}s_ctx=NULL;
+    if(s_dev){ID3D11Device_Release(s_dev);}s_dev=NULL;
+}
+static int scale_open(void){
+    typedef HRESULT (WINAPI *Create)(IDXGIAdapter*,D3D_DRIVER_TYPE,HMODULE,UINT,const D3D_FEATURE_LEVEL*,UINT,UINT,ID3D11Device**,D3D_FEATURE_LEVEL*,ID3D11DeviceContext**);
+    HMODULE dll=LoadLibraryExW(L"d3d11.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);FARPROC symbol=dll?GetProcAddress(dll,"D3D11CreateDevice"):NULL;if(!symbol)return 0;
+    Create create;memcpy(&create,&symbol,sizeof(create));
+    static const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0};
+    if(FAILED(create(NULL,D3D_DRIVER_TYPE_HARDWARE,NULL,D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,3,D3D11_SDK_VERSION,&s_dev,NULL,&s_ctx))){s_dev=NULL;s_ctx=NULL;return 0;}
+    return scaler_open(s_dev,&s_scaler);
+}
+static const uint32_t *scale_on_card(struct enlarged *e,const uint32_t *pixels,unsigned w,unsigned h,int scale,unsigned out_w,unsigned out_h,unsigned *row){
+    D3D11_TEXTURE2D_DESC desc;memset(&desc,0,sizeof(desc));desc.MipLevels=1;desc.ArraySize=1;desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
+    if(!e->source||e->w!=w||e->h!=h){
+        if(e->view){ID3D11ShaderResourceView_Release(e->view);}e->view=NULL;
+        if(e->source){ID3D11Texture2D_Release(e->source);}e->source=NULL;
+        desc.Width=w;desc.Height=h;desc.Usage=D3D11_USAGE_DYNAMIC;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        if(FAILED(ID3D11Device_CreateTexture2D(s_dev,&desc,NULL,&e->source))){e->source=NULL;return NULL;}
+        if(FAILED(ID3D11Device_CreateShaderResourceView(s_dev,(ID3D11Resource*)e->source,NULL,&e->view))){e->view=NULL;return NULL;}
+        e->w=w;e->h=h;
+    }
+    if(!e->staging||e->target.w!=out_w||e->target.h!=out_h){
+        if(e->staging){ID3D11Texture2D_Release(e->staging);}e->staging=NULL;
+        if(!drawn_size(s_dev,&e->target,out_w,out_h))return NULL;
+        desc.Width=out_w;desc.Height=out_h;desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        if(FAILED(ID3D11Device_CreateTexture2D(s_dev,&desc,NULL,&e->staging))){e->staging=NULL;return NULL;}
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if(FAILED(ID3D11DeviceContext_Map(s_ctx,(ID3D11Resource*)e->source,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return NULL;
+    for(unsigned y=0;y<h;y++)memcpy((uint8_t*)mapped.pData+(size_t)y*mapped.RowPitch,pixels+(size_t)y*w,(size_t)w*4);
+    ID3D11DeviceContext_Unmap(s_ctx,(ID3D11Resource*)e->source,0);
+    scaler_draw(s_dev,s_ctx,&s_scaler,scale,e->view,w,h,e->target.rtv,0,0,(int)out_w,(int)out_h);
+    ID3D11DeviceContext_CopyResource(s_ctx,(ID3D11Resource*)e->staging,(ID3D11Resource*)e->target.texture);
+    if(FAILED(ID3D11DeviceContext_Map(s_ctx,(ID3D11Resource*)e->staging,0,D3D11_MAP_READ,0,&mapped)))return NULL;
+    s_mapped=e->staging;*row=mapped.RowPitch/4;return mapped.pData;
+}
+const uint32_t *eh_d3d_scale(int slot,const uint32_t *pixels,unsigned w,unsigned h,int scale,unsigned out_w,unsigned out_h,unsigned *row){
+    /* Only enlarging: GDI makes a picture smaller better than one look at each pixel would. */
+    if(s_failed||!pixels||!w||!h||out_w<=w||out_h<=h)return NULL;
+    eh_d3d_scale_done();
+    const uint32_t *shown=s_dev||scale_open()?scale_on_card(&s_slots[slot?1:0],pixels,w,h,scale,out_w,out_h,row):NULL;
+    if(!shown){s_failed=1;eh_d3d_scale_close();fprintf(stderr,"Direct3D 11: the picture could not be enlarged on the graphics card; it is shown smooth\n");}
+    return shown;
+}
+
 /* --- entry points ---------------------------------------------------------------------------------------- */
 int eh_d3d_create(unsigned context_type){
     if(api)return api==context_type;
@@ -490,8 +666,12 @@ int eh_d3d_create(unsigned context_type){(void)context_type;return 0;}
 const void *eh_d3d_interface(void){return 0;}
 int eh_d3d_read(unsigned width,unsigned height,uint32_t *out,unsigned *out_w,unsigned *out_h){(void)width;(void)height;(void)out;(void)out_w;(void)out_h;return -1;}
 void eh_d3d_destroy(void){}
+void eh_d3d_hold(int on){(void)on;}
 int eh_d3d_present_attach(void *hwnd){(void)hwnd;return 0;}
-int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int smooth,int integer_scale,const uint32_t *overlay,unsigned overlay_w,unsigned overlay_h,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h){(void)frame_w;(void)frame_h;(void)aspect;(void)sync;(void)smooth;(void)integer_scale;(void)overlay;(void)overlay_w;(void)overlay_h;(void)overlay_changed;(void)view_x;(void)view_y;(void)view_w;(void)view_h;return 0;}
+int eh_d3d_present(unsigned frame_w,unsigned frame_h,float aspect,int sync,int scale,int integer_scale,const uint32_t *overlay,unsigned overlay_w,unsigned overlay_h,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h){(void)frame_w;(void)frame_h;(void)aspect;(void)sync;(void)scale;(void)integer_scale;(void)overlay;(void)overlay_w;(void)overlay_h;(void)overlay_changed;(void)view_x;(void)view_y;(void)view_w;(void)view_h;return 0;}
 int eh_d3d_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){(void)out;(void)out_w;(void)out_h;return 0;}
 void eh_d3d_present_detach(void){}
+const uint32_t *eh_d3d_scale(int slot,const uint32_t *pixels,unsigned w,unsigned h,int scale,unsigned out_w,unsigned out_h,unsigned *row){(void)slot;(void)pixels;(void)w;(void)h;(void)scale;(void)out_w;(void)out_h;(void)row;return 0;}
+void eh_d3d_scale_done(void){}
+void eh_d3d_scale_close(void){}
 #endif

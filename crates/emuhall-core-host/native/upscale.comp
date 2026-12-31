@@ -1,0 +1,54 @@
+#version 450
+/* Clean pixels and FSR for the Vulkan window (vkhost.c): the scaling of present.c, as a compute shader.
+   MODE 0 is clean pixels, 1 is EASU (FSR 1's enlargement) and 2 is RCAS (its sharpening, after EASU).
+   EASU and RCAS: Copyright (c) 2021 Advanced Micro Devices, Inc., MIT licence, rewritten from ffx_fsr1.h (licence:
+   third-party/notices/FSR1-LICENSE.txt, also in the packages' notices).
+   After a change: glslc -O -mfmt=c --target-env=vulkan1.1 upscale.comp -o upscale_spv.h */
+layout(local_size_x=8,local_size_y=8) in;
+layout(constant_id=0) const int MODE=0;
+layout(binding=0) uniform sampler2D picture;
+layout(binding=1,rgba8) uniform writeonly image2D drawn;
+layout(push_constant) uniform Sizes{vec2 size;vec2 outsize;};
+vec3 tap(vec2 p){return textureLod(picture,p,0.0).rgb;}
+vec3 cell(vec2 c){return tap((c+0.5)/size);}
+vec3 clean(vec2 p){
+ vec2 ratio=max(outsize/size,vec2(1.0));vec2 at=p*size;vec2 cell=floor(at);vec2 f=at-cell-0.5;vec2 flatpart=0.5-0.5/ratio;
+ f=(f-clamp(f,-flatpart,flatpart))*ratio+0.5;return tap((cell+f)/size);}
+vec3 rcas(vec2 p){
+ vec2 d=1.0/size;vec3 b=tap(p-vec2(0.0,d.y));vec3 l=tap(p-vec2(d.x,0.0));vec3 e=tap(p);vec3 r=tap(p+vec2(d.x,0.0));vec3 h=tap(p+vec2(0.0,d.y));
+ vec3 low=min(min(b,l),min(r,h));vec3 high=max(max(b,l),max(r,h));
+ vec3 hitlow=min(low,e)/max(4.0*high,vec3(0.0001));vec3 hithigh=(1.0-max(high,e))/min(4.0*low-4.0,vec3(-0.0001));
+ vec3 lobes=max(-hitlow,hithigh);float lobe=max(-0.1875,min(max(lobes.r,max(lobes.g,lobes.b)),0.0))*0.87;
+ return clamp(((b+l+r+h)*lobe+e)/(4.0*lobe+1.0),0.0,1.0);}
+float luma(vec3 c){return c.b*0.5+c.r*0.5+c.g;}
+void corner_shape(inout vec2 dir,inout float len,float w,float a,float b,float c,float d,float e){
+ float dc=d-c;float cb=c-b;float lx=max(abs(dc),abs(cb));float dx=d-b;lx=clamp(abs(dx)/max(lx,0.0001),0.0,1.0);dir.x+=dx*w;len+=lx*lx*w;
+ float ec=e-c;float ca=c-a;float ly=max(abs(ec),abs(ca));float dy=e-a;ly=clamp(abs(dy)/max(ly,0.0001),0.0,1.0);dir.y+=dy*w;len+=ly*ly*w;}
+void add(inout vec3 sum,inout float weight,vec2 off,vec2 dir,vec2 len,float lob,float clp,vec3 c){
+ vec2 v=vec2(dot(off,dir),dot(off,vec2(-dir.y,dir.x)))*len;float d2=min(dot(v,v),clp);
+ float wb=0.4*d2-1.0;float wa=lob*d2-1.0;wb*=wb;wa*=wa;wb=1.5625*wb-0.5625;float w=wb*wa;sum+=c*w;weight+=w;}
+vec3 enlarge(vec2 uv){
+ vec2 pp=uv*size-0.5;vec2 fp=floor(pp);pp-=fp;
+ vec3 b=cell(fp+vec2(0.0,-1.0));vec3 c=cell(fp+vec2(1.0,-1.0));
+ vec3 e=cell(fp+vec2(-1.0,0.0));vec3 f=cell(fp);vec3 g=cell(fp+vec2(1.0,0.0));vec3 h=cell(fp+vec2(2.0,0.0));
+ vec3 i=cell(fp+vec2(-1.0,1.0));vec3 j=cell(fp+vec2(0.0,1.0));vec3 k=cell(fp+vec2(1.0,1.0));vec3 l=cell(fp+vec2(2.0,1.0));
+ vec3 n=cell(fp+vec2(0.0,2.0));vec3 o=cell(fp+vec2(1.0,2.0));
+ float bl=luma(b);float cl=luma(c);float el=luma(e);float fl=luma(f);float gl=luma(g);float hl=luma(h);
+ float il=luma(i);float jl=luma(j);float kl=luma(k);float ll=luma(l);float nl=luma(n);float ol=luma(o);
+ vec2 dir=vec2(0.0);float len=0.0;
+ corner_shape(dir,len,(1.0-pp.x)*(1.0-pp.y),bl,el,fl,gl,jl);corner_shape(dir,len,pp.x*(1.0-pp.y),cl,fl,gl,hl,kl);
+ corner_shape(dir,len,(1.0-pp.x)*pp.y,fl,il,jl,kl,nl);corner_shape(dir,len,pp.x*pp.y,gl,jl,kl,ll,ol);
+ float d2=dot(dir,dir);if(d2<0.000030517578)dir=vec2(1.0,0.0);else dir/=sqrt(d2);
+ len*=0.5;len*=len;float stretch=dot(dir,dir)/max(abs(dir.x),abs(dir.y));vec2 len2=vec2(1.0+(stretch-1.0)*len,1.0-0.5*len);
+ float lob=0.5-0.29*len;float clp=1.0/lob;vec3 sum=vec3(0.0);float weight=0.0;
+ add(sum,weight,vec2(0.0,-1.0)-pp,dir,len2,lob,clp,b);add(sum,weight,vec2(1.0,-1.0)-pp,dir,len2,lob,clp,c);
+ add(sum,weight,vec2(-1.0,1.0)-pp,dir,len2,lob,clp,i);add(sum,weight,vec2(0.0,1.0)-pp,dir,len2,lob,clp,j);
+ add(sum,weight,-pp,dir,len2,lob,clp,f);add(sum,weight,vec2(-1.0,0.0)-pp,dir,len2,lob,clp,e);
+ add(sum,weight,vec2(1.0,1.0)-pp,dir,len2,lob,clp,k);add(sum,weight,vec2(2.0,1.0)-pp,dir,len2,lob,clp,l);
+ add(sum,weight,vec2(2.0,0.0)-pp,dir,len2,lob,clp,h);add(sum,weight,vec2(1.0,0.0)-pp,dir,len2,lob,clp,g);
+ add(sum,weight,vec2(1.0,2.0)-pp,dir,len2,lob,clp,o);add(sum,weight,vec2(0.0,2.0)-pp,dir,len2,lob,clp,n);
+ vec3 low=min(min(f,g),min(j,k));vec3 high=max(max(f,g),max(j,k));return min(high,max(low,sum/weight));}
+void main(){
+ ivec2 at=ivec2(gl_GlobalInvocationID.xy);if(at.x>=int(outsize.x)||at.y>=int(outsize.y))return;
+ vec2 uv=(vec2(at)+0.5)/outsize;
+ imageStore(drawn,at,vec4(MODE==0?clean(uv):MODE==1?enlarge(uv):rcas(uv),1.0));}

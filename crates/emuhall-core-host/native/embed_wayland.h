@@ -66,7 +66,7 @@ static void wl_receive(void){
             }
             wl.keys[sc]=m.v[1]!=0;break;}
         case WL_POINTER:wl.x=(float)m.v[0];wl.y=(float)m.v[1];wl.buttons=(unsigned)m.v[2];break;
-        case WL_DOUBLE_CLICK:if(!touch_system)wl.toggles=1;break;
+        case WL_DOUBLE_CLICK:if(!touch_system&&!over_rewind_button(wl.x,wl.y))wl.toggles=1;break;
         case WL_FOCUS:wl.focus=m.v[0];if(!wl.focus)wl_forget_keys();break;
         case WL_RELEASE:if(m.v[0]>=0&&m.v[0]<WL_SLOTS&&wl.slot[m.v[0]].gen==m.v[1])wl.slot[m.v[0]].busy=0;break;
         case WL_FAILED:wl.failed=1;break;
@@ -164,7 +164,7 @@ static int wl_open(void){
     if(wl.fd<0||connect(wl.fd,(struct sockaddr*)&a,sizeof(a))){fprintf(stderr,"The launcher's game socket is not reachable: %s\n",strerror(errno));wl_close();return 0;}
     if(!wl_wait(&wl.w,2000)){fprintf(stderr,"The launcher did not answer on its game socket\n");wl_close();return 0;}
     window=p_SDL_CreateWindow("EmuHall game",64,64,SDL_WINDOW_HIDDEN|SDL_WINDOW_BORDERLESS);
-    if(window)renderer=p_SDL_CreateRenderer(window,"opengl");
+    if(window)renderer=make_renderer(window,"opengl");
     if(window&&!renderer)renderer=p_SDL_CreateRenderer(window,"opengles2");
     if(renderer&&wl_egl_load()&&wl_slot_make(0)&&wl_wait(&wl.ready,2000)){
         p_SDL_SetRenderTarget(renderer,NULL);wl.active=1;
@@ -174,5 +174,5 @@ static int wl_open(void){
     wl.active=renderer&&wl.Export;wl_close();
     if(renderer)p_SDL_DestroyRenderer(renderer);
     if(window)p_SDL_DestroyWindow(window);
-    renderer=NULL;window=NULL;return 0;
+    renderer=NULL;window=NULL;sharing=0;return 0;
 }

@@ -3,7 +3,8 @@
 #include <stdint.h>
 #include <stddef.h>
 int eh_desktop_open(double rate,int hidden);
-int eh_desktop_poll(void); /* bit 1: menu; bit 2: close; bit 4: full screen asked for (embedded) */
+int eh_desktop_poll(void); /* bit 1: menu; bit 2: close; bit 4: full screen asked for (embedded);
+   bit 8: Android, the game left the screen while it was played (always with bit 1) */
 /* Linux: the launcher's X11 window to draw the game in (0: a window of its own). Before the first SDL call. With
    EMUHALL_EMBED_SOCKET set the launcher is on Wayland and shows the game itself (embed_wayland.h); any value but 0. */
 void eh_desktop_embed(uintptr_t parent);
@@ -11,14 +12,42 @@ int eh_desktop_focus(void);
 int eh_desktop_key(int key);
 int16_t eh_desktop_pointer(unsigned id);
 int eh_desktop_video(const uint32_t*,unsigned,unsigned,int,int);
-void eh_desktop_audio(const int16_t*,size_t,int,int,unsigned);
+void eh_desktop_audio(const int16_t*,size_t,int,int);
+void eh_desktop_audio_frame(double,unsigned);
+unsigned eh_desktop_audio_dry(void);
 void eh_desktop_audio_rate(double);
+void eh_desktop_audio_flush(void); /* drops what waits to be heard */
+/* Rewind: whether the game offers it and whether it is going back now; whether its button is on screen; whether that
+   button is held. */
+void eh_desktop_rewind(int on,int running);
+int eh_desktop_rewind_button(void);
+int eh_desktop_rewind_held(void);
+void eh_desktop_frame_rate(double fps); /* Android: the game's frame rate, for the screen's refresh rate. Cheap to repeat. */
 void eh_desktop_pause(int);
 void eh_desktop_close(void);
 double eh_desktop_now(void);
 int eh_desktop_gl_create(int,unsigned,unsigned);
 void *eh_desktop_gl_proc(const char*);
 void eh_desktop_gl_close(void);
+/* Not on Windows: a hardware engine's frames drawn by the window's own renderer, without passing through the CPU.
+   eh_desktop_shared: 1 when this window can (after eh_desktop_open). eh_desktop_video_shared draws one, 0 on failure.
+   The rest is for glhost.c, with the engine's context current. */
+#include "present.h"
+int eh_desktop_shared(void);
+int eh_desktop_video_shared(eh_shared_frame*,int);
+int eh_desktop_share_export(unsigned texture,void **image);
+void eh_desktop_share_unused(eh_shared_frame*); /* the frame is replaced before the window drew it */
+void eh_desktop_share_drop(int slot,void **image);
+void *eh_desktop_share_mark(void);
+void eh_desktop_share_reuse(int slot);
+/* The same for a Vulkan engine (vkhost.c): 1 when this window can open its pictures. eh_desktop_vulkan_idle waits until
+   the window has finished drawing from a picture. */
+int eh_desktop_shared_vulkan(void);
+void eh_desktop_vulkan_idle(int slot);
+/* How pictures are scaled (EH_SCALE_*) and the effect over them (EH_FILTER_*); eh_desktop_effects: 1 when this window
+   draws the effects itself, so the picture must not be filtered before. */
+void eh_desktop_picture(int scale,int filter);
+int eh_desktop_effects(void);
 int eh_desktop_shader_begin(void);
 void eh_desktop_shader_end(void);
 void eh_desktop_shader_close(void);

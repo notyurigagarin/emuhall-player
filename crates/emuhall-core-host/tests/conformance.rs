@@ -358,8 +358,285 @@ fn rewind_restores_an_older_complete_snapshot_without_using_disk_slots() {
             < u32::from_ne_bytes(first[..4].try_into().unwrap())
     );
     assert_eq!(&older[..4], &older[8..12]);
+    // Held while the game runs: it goes back until released, and plays on from there.
+    writeln!(pipe, "resume").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        writeln!(pipe, "properties").unwrap();
+        let event = next();
+        if event["runtime"]["rewindSteps"].as_u64().unwrap_or(0) >= 6 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "No history after resuming: {event}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    writeln!(pipe, "rewind-hold 1").unwrap();
+    let mut started = next();
+    while started["event"] == "properties" {
+        started = next();
+    }
+    assert_eq!(started["event"], "rewind-start");
+    thread::sleep(Duration::from_millis(100));
+    writeln!(pipe, "rewind-hold 0").unwrap();
+    assert_eq!(next()["event"], "rewind-end");
     writeln!(pipe, "quit").unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+/// A game played through the launcher's pipe, for the rewind tests.
+struct Session {
+    child: std::process::Child,
+    pipe: std::process::ChildStdin,
+    events: std::sync::mpsc::Receiver<serde_json::Value>,
+    dir: tempfile::TempDir,
+}
+impl Session {
+    fn start(core: &str, slow_state_ms: &str) -> Self {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let rom = dir.path().join("session.ehdemo");
+        fs::write(&rom, b"EMUHALL-DEMO\0original rewind session").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_emuhall-core-host"))
+            .args([
+                core,
+                rom.to_str().unwrap(),
+                dir.path().join("native.srm").to_str().unwrap(),
+                "0",
+                "control",
+            ])
+            .env("EMUHALL_WAIT_FOR_LAUNCHER", "1")
+            .env("EH_SLOW_STATE_MS", slow_state_ms)
+            .env("EH_OPTION_LOG", dir.path().join("options.log"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdin.take().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let (sender, events) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if let Ok(event) = serde_json::from_str(&line) {
+                    let _ = sender.send(event);
+                }
+            }
+        });
+        let mut session = Self {
+            child,
+            pipe,
+            events,
+            dir,
+        };
+        session.wait("started");
+        session.say("set rewind on");
+        session.say("start");
+        session
+    }
+    fn say(&mut self, command: &str) {
+        use std::io::Write;
+        writeln!(self.pipe, "{command}").unwrap();
+    }
+    /// The next event of this name; an error in between fails the test.
+    fn wait(&mut self, name: &str) -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = self
+                .events
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {name}"));
+            assert_ne!(event["event"], "error", "waiting for {name}: {event}");
+            if event["event"] == name {
+                return event;
+            }
+        }
+    }
+    /// Lets the game play until there are moments to go back to.
+    fn play(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.say("properties");
+            let runtime = self.wait("properties")["runtime"].clone();
+            assert_eq!(runtime["rewindSupported"], true, "{runtime}");
+            assert_eq!(runtime["rewindReason"], "", "{runtime}");
+            if runtime["rewindSteps"].as_u64().unwrap() >= 3 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no history: {runtime}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn rewind(&mut self) {
+        self.play();
+        self.say("rewind-hold 1");
+        self.wait("rewind-start");
+        thread::sleep(Duration::from_millis(30));
+        self.say("rewind-hold 0");
+        self.wait("rewind-end");
+    }
+    fn until_too_heavy(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.say("properties");
+            let properties = self.wait("properties");
+            if properties["runtime"]["rewindReason"] == "heavy" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{properties}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn quit(mut self) {
+        self.say("quit");
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// It once worked a single time and was then gone for the session: every press must go back, whatever came before.
+fn rewind_all_session(slow_state_ms: &str) {
+    let mut game = Session::start(env!("EH_CORE_TEMPORAL"), slow_state_ms);
+    for _ in 0..12 {
+        game.rewind();
+    }
+    for _ in 0..3 {
+        game.say("menu");
+        game.wait("menu");
+        game.say("resume");
+        game.rewind();
+        game.say("menu");
+        game.wait("menu");
+        game.say("save-state 1");
+        game.wait("state-saved");
+        game.say("resume");
+        game.rewind();
+        game.say("menu");
+        game.wait("menu");
+        game.say("load-state 1");
+        game.wait("state-loaded");
+        game.say("resume");
+        game.rewind();
+        game.say("fast-forward");
+        game.rewind();
+        game.say("fast-forward");
+        game.rewind();
+    }
+    game.quit();
+}
+#[test]
+fn rewind_works_again_and_again_all_session() {
+    rewind_all_session("0");
+}
+#[test]
+fn rewind_of_a_heavy_game_works_again_and_again_too() {
+    rewind_all_session("45");
+}
+/// Where moments are seconds apart, the seconds announced are the seconds there are: a short press stays at the last
+/// moment, and holding reaches the one before it when the count runs out, not at once.
+#[test]
+fn the_seconds_announced_are_the_seconds_there_are() {
+    let mut game = Session::start(env!("EH_CORE_TEMPORAL"), "120");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        game.say("properties");
+        if game.wait("properties")["runtime"]["rewindSteps"].as_u64().unwrap() >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no history");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut hold = |ms: u64| {
+        game.say("rewind-hold 1");
+        let seconds = game.wait("rewind-start")["seconds"].as_f64().unwrap();
+        thread::sleep(Duration::from_millis(ms));
+        game.say("rewind-hold 0");
+        (seconds, game.wait("rewind-end")["frame"].as_f64().unwrap())
+    };
+    let (seconds, last) = hold(300);
+    assert!(seconds > 3.0, "{seconds}");
+    let (again, still) = hold(300);
+    assert_eq!((again, still), (seconds, last), "a short press left the last moment");
+    let (_, first) = hold((seconds * 500.0) as u64 + 700);
+    assert!(((last - first) / 60.0 - seconds).abs() < 0.1, "{seconds} s announced, frames {first} to {last}");
+    let (none, end) = hold(300);
+    assert_eq!((none, end), (0.0, first));
+    game.quit();
+}
+/// Rewind adapts to the game, never the reverse: the engine hears of no option change (resolution, renderer, anything)
+/// but the player's own, with rewind on, off, light, heavy or given up.
+#[test]
+fn rewind_leaves_every_engine_option_as_the_player_set_it() {
+    for slow_state_ms in ["0", "45", "900"] {
+        let mut game = Session::start(env!("EH_CORE_TEMPORAL"), slow_state_ms);
+        let log = game.dir.path().join("options.log");
+        let seen = |lines: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fs::read_to_string(&log).unwrap_or_default() != lines {
+                let now = fs::read_to_string(&log).unwrap_or_default();
+                assert!(Instant::now() < deadline, "{now:?} for {lines:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        game.say("set rewind off");
+        game.say("core-option fixture_mode alternate");
+        seen("alternate\n");
+        game.say("properties");
+        let before = game.wait("properties")["options"].clone();
+        game.say("set rewind on");
+        if slow_state_ms == "900" {
+            game.until_too_heavy();
+        } else {
+            for _ in 0..4 {
+                game.rewind();
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+        seen("alternate\n");
+        game.say("core-option fixture_mode standard");
+        seen("alternate\nstandard\n");
+        if slow_state_ms != "900" {
+            game.rewind();
+        }
+        game.say("set rewind off");
+        game.say("properties");
+        assert_eq!(game.wait("properties")["options"], before);
+        thread::sleep(Duration::from_millis(100));
+        seen("alternate\nstandard\n");
+        game.quit();
+    }
+}
+#[test]
+fn a_rewind_that_cannot_work_says_so_on_every_press() {
+    let mut game = Session::start(env!("EH_CORE_TEMPORAL_FAIL"), "0");
+    game.play();
+    for _ in 0..3 {
+        game.say("rewind-hold 1");
+        assert_eq!(game.wait("rewind-unavailable")["reason"], "engine");
+        game.say("rewind-hold 0");
+        thread::sleep(Duration::from_millis(60));
+    }
+    game.quit();
+}
+
+/// Moments that stop the game for over three quarters of a second end the history instead of freezing it again and again, and every
+/// press says why.
+#[test]
+fn a_game_that_would_freeze_for_rewind_says_so_on_every_press() {
+    let mut game = Session::start(env!("EH_CORE_TEMPORAL"), "900");
+    game.until_too_heavy();
+    for _ in 0..3 {
+        game.say("rewind-hold 1");
+        assert_eq!(game.wait("rewind-unavailable")["reason"], "heavy");
+        game.say("rewind-hold 0");
+        thread::sleep(Duration::from_millis(60));
+    }
+    game.quit();
 }
 
 #[cfg(windows)]
@@ -411,6 +688,38 @@ fn run(core: &str) -> (bool, String) {
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).into_owned(),
     )
+}
+/// An engine that writes the same line every frame leaves a few of them in the session log, not one a frame
+/// (engine_log.h); warnings keep more, and a line of its own is always there.
+#[test]
+fn repeated_engine_log_lines_are_thinned_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("demo.ehdemo");
+    fs::write(&rom, b"EMUHALL-DEMO\0original fixture").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_emuhall-core-host"))
+        .args([
+            env!("EH_CORE_CHATTY"),
+            rom.to_str().unwrap(),
+            dir.path().join("save.srm").to_str().unwrap(),
+            "130",
+            "headless",
+        ])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    let lines = |text: &str| log.lines().filter(|l| l.contains(text)).count();
+    // The first 20, then the 32nd, 64th and 128th.
+    assert_eq!(lines("Synthetic DMA"), 23, "{log}");
+    assert!(
+        log.contains(
+            "Synthetic DMA 127 from 0x02001FC0 [128 lines like this so far; most are left out]"
+        ),
+        "{log}"
+    );
+    // The first 100, then the 128th.
+    assert_eq!(lines("Synthetic warning"), 101, "{log}");
+    assert_eq!(lines("Synthetic disc read failed"), 1, "{log}");
 }
 /// The Libretro requests answered since 2026-12-08: performance and frame-time interfaces, option changes by the
 /// engine, throttle and state context, messages, and a picture/timing change while running (refused when it would
@@ -564,7 +873,7 @@ fn cheats_sent_before_the_first_frame_reach_engines_that_start_late() {
 
 #[test]
 fn engines_offering_a_dualshock_get_one_so_analog_sticks_work() {
-    // PCSX ReARMed lists a digital pad first; choosing it would leave PS1 sticks dead.
+    // PS1 engines list a digital pad first; choosing it would leave the sticks dead.
     use std::io::{BufRead, BufReader, Write};
     let dir = tempfile::tempdir().unwrap();
     let rom = dir.path().join("fixture.ehdemo");
@@ -711,8 +1020,17 @@ fn launcher_commands_pause_states_screenshots_and_quit() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut next =
-        || -> serde_json::Value { serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap() };
+    // Whether a load can be undone is announced when the kept state is on disk, so it can come before or after the
+    // event of the load itself.
+    let mut next = || -> serde_json::Value {
+        loop {
+            let event: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if event["event"] != "undo-load" {
+                return event;
+            }
+        }
+    };
     let mut send = |command: &str| writeln!(stdin, "{command}").unwrap();
     assert_eq!(next()["event"], "started");
     send("load-state 2");
@@ -745,6 +1063,11 @@ fn launcher_commands_pause_states_screenshots_and_quit() {
         next(),
         serde_json::json!({"event":"state-loaded","slot":10})
     );
+    // A load can be taken back once; the kept state is not one of the ten slots.
+    send("undo-load");
+    assert_eq!(next(), serde_json::json!({"event":"load-undone"}));
+    send("undo-load");
+    assert_eq!(next()["message"], "There is no loaded state to undo.");
     for command in [
         "save-state 0",
         "save-state 11",
@@ -775,6 +1098,7 @@ fn launcher_commands_pause_states_screenshots_and_quit() {
     let stats = next();
     assert!(stats.get("event").is_none() && stats["save_bytes"] == 32);
     assert!(child.wait().unwrap().success());
+    assert!(!dir.path().join("undo.state").exists());
     assert_eq!(
         emuhall_player_runtime::snapshots::inspect(&dir.path().join("state2.state"))
             .unwrap()
@@ -886,6 +1210,151 @@ fn saving_and_closing_uses_a_separate_verified_resume_state_and_failed_saves_sta
             );
         }
     }
+}
+
+/// A controlled session of the original demo in `dir`, past its "started" event.
+struct Played {
+    child: std::process::Child,
+    pipe: Option<std::process::ChildStdin>,
+    events: std::sync::mpsc::Receiver<serde_json::Value>,
+}
+impl Played {
+    fn start(dir: &std::path::Path, resume: Option<&str>) -> Self {
+        use std::io::{BufRead, BufReader};
+        let rom = dir.join("original.ehdemo");
+        fs::write(&rom, b"EMUHALL-DEMO\0original fixture").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_emuhall-core-host"));
+        command
+            .args([
+                env!("EH_CORE_VALID"),
+                rom.to_str().unwrap(),
+                dir.join("native.srm").to_str().unwrap(),
+                "0",
+                "control",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(value) = resume {
+            command.env("EMUHALL_RESUME_CONTINUE", value);
+        }
+        let mut child = command.spawn().unwrap();
+        let out = child.stdout.take().unwrap();
+        let (tx, events) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            }
+        });
+        let pipe = child.stdin.take();
+        let played = Self {
+            child,
+            pipe,
+            events,
+        };
+        assert_eq!(played.next()["event"], "started");
+        played
+    }
+    fn next(&self) -> serde_json::Value {
+        self.events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker response")
+    }
+    fn send(&mut self, line: &str) {
+        use std::io::Write;
+        writeln!(self.pipe.as_mut().unwrap(), "{line}").unwrap();
+    }
+    fn finish(mut self) {
+        self.pipe = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success());
+                return;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("worker did not close");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+fn appears(path: &std::path::Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if emuhall_player_runtime::snapshots::inspect(path).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn the_automatic_point_outlives_only_a_game_nobody_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let point = dir.path().join("auto.state");
+    let mine = ["state1.state", "state10.state", "resume.state"];
+    for name in mine {
+        fs::write(dir.path().join(name), format!("kept {name}")).unwrap();
+    }
+
+    // Kept while paused; the launcher going away afterwards leaves it there.
+    let mut game = Played::start(dir.path(), None);
+    game.send("menu");
+    assert_eq!(game.next()["event"], "menu");
+    game.send("auto-save");
+    assert!(appears(&point), "the automatic point was not written");
+    game.finish();
+    assert!(point.exists());
+
+    // It loads, and a person closing the continued game ends it.
+    for quit in ["quit", "quit 1"] {
+        let mut game = Played::start(dir.path(), Some("auto"));
+        game.send("menu");
+        assert_eq!(game.next()["event"], "menu");
+        game.send("auto-save");
+        game.send("resume");
+        assert_eq!(game.next()["event"], "resumed");
+        assert!(appears(&point));
+        game.send(quit);
+        game.finish();
+        assert!(!point.exists(), "{quit} left the automatic point behind");
+        // The next round continues from a fresh one.
+        let mut game = Played::start(dir.path(), None);
+        game.send("menu");
+        assert_eq!(game.next()["event"], "menu");
+        game.send("auto-save");
+        assert!(appears(&point));
+        game.finish();
+    }
+
+    // A short visit that did not continue there leaves an earlier session's point alone.
+    let mut game = Played::start(dir.path(), None);
+    game.send("quit");
+    game.finish();
+    assert!(point.exists());
+
+    // The person's own states are never touched.
+    for name in mine {
+        assert_eq!(
+            fs::read(dir.path().join(name)).unwrap(),
+            format!("kept {name}").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn the_automatic_point_is_only_taken_while_the_game_is_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = Played::start(dir.path(), None);
+    game.send("auto-save");
+    // The next answered command shows that the ignored one was read.
+    game.send("screenshot");
+    assert_eq!(game.next()["event"], "screenshot");
+    game.finish();
+    assert!(!dir.path().join("auto.state").exists());
 }
 
 #[test]

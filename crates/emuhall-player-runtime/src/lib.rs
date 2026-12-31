@@ -4,6 +4,7 @@
 pub mod cheats;
 pub mod input;
 pub mod relay;
+pub mod rewind;
 pub mod snapshots;
 pub mod timeline;
 pub mod video;

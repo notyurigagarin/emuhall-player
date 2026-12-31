@@ -13,6 +13,8 @@
 #include "timestretch.h"
 #include "audio_pacing.h"
 #include "picture_layout.h"
+#include "perf_hint.h"
+#include "engine_log.h"
 #include "achievements.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -39,6 +41,7 @@ static int key_map[16]={'Z','A',16,13,38,40,37,39,'X','S','Q','W','E','R','D','F
 static const char *const key_names[16]={"b","y","select","start","up","down","left","right","a","x","l","r","l2","r2","l3","r3"};
 static int system_keys[21]={9,'1','2','3','4','5','6','7','8','9','0',112,113,114,115,116,117,118,119,120,121};
 static const char *system_names[21]={"fast-forward","save.1","save.2","save.3","save.4","save.5","save.6","save.7","save.8","save.9","save.10","load.1","load.2","load.3","load.4","load.5","load.6","load.7","load.8","load.9","load.10"};
+static int rewind_key=8; /* "set sys.rewind": held, not pressed (rewind.h) */
 static int system_key(int key){for(unsigned i=0;i<21;i++)if(system_keys[i]==key)return 1;return key==27||key==32;}
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -69,7 +72,7 @@ static double audio_tempo=1.0;
 static double audio_work_ratio=1.0;
 static int audio_prime_enabled,audio_priming;
 static int16_t prev_l,prev_r;
-static int vsync_mode;
+static int vsync_mode,vsync_fits; /* vsync_fits: the display matches the game; vsync_mode: and paces it */
 /* The display's real vertical blank, via the kernel graphics thunks in gdi32. DwmFlush is only a fallback: the
    compositor skips passes when nothing changes, which makes it an unreliable clock. */
 typedef struct{HDC hDc;UINT hAdapter;LUID AdapterLuid;UINT VidPnSourceId;}EhOpenAdapterFromHdc;
@@ -114,6 +117,7 @@ static volatile LONG view_x,view_y,view_w,view_h,view_nds_layout;
    Left Right A X L R L2 R2 L3 R3. "set key.<button> <code>" changes one. */
 static CRITICAL_SECTION paint_lock;
 static char system_notice[128];static double system_notice_until;
+static int overlay_rewind_held(void);
 static CRITICAL_SECTION queue_lock;
 #define LOCK() EnterCriticalSection(&queue_lock)
 #define UNLOCK() LeaveCriticalSection(&queue_lock)
@@ -135,7 +139,7 @@ static void nap(unsigned ms){struct timespec t={(time_t)(ms/1000),(long)(ms%1000
    (truncating 16.7 ms to 16 made frames uneven), and not SDL's clock: SDL reads CLOCK_MONOTONIC_RAW, which the kernel
    does not correct, and on machines with a poorly calibrated timer (measured in WSL: 5.6% fast) games ran too fast. */
 /* EMUHALL_PACE_DEBUG=1: once a second, where each frame's time went (stderr). */
-static int pace_debug;static unsigned pace_frames,pace_late,pace_resets;static double pace_present_ms,pace_sleep_ms,pace_since;
+static int pace_debug;static unsigned pace_frames,pace_late,pace_resets,pace_held;static double pace_present_ms,pace_sleep_ms,pace_since,pace_ended,pace_longest;
 static double now_ms(void);
 static void sleep_until_ms(double deadline_ms){
     if(deadline_ms<=now_ms())return;
@@ -200,9 +204,20 @@ static int diagnostic_mode,diagnostic_mask=-1;
 static int variable_states;
 static unsigned controller_ports=1,controller_devices[4]={RETRO_DEVICE_JOYPAD,RETRO_DEVICE_NONE,RETRO_DEVICE_NONE,RETRO_DEVICE_NONE};
 static int temporal_supported,runahead_supported,rewind_enabled,runahead_enabled,speculating;
+/* Rewind (rewind.h). rewinding: the game is going back now; its frames are drawn, but not heard, counted or felt. */
+static int rewinding,rewind_wanted,rewind_armed,rewind_hold_command,rewind_resync; /* armed: wanted, and neither online nor hardcore */
+static const char *rewind_reason(void);
+/* "set fps-limit 30": only every limit_every-th picture is shown, while the game and its sound run at full speed.
+   show_turn: this frame is one of them. */
+static int fps_limit=60;static unsigned limit_every=1,limit_count;static int show_turn=1;
+static unsigned presented; /* pictures that reached the screen */
 static void eventf(const char*,...);
 static unsigned screen_filter;static int shader_failed;
-static void presentation_filter(uint32_t *pixels,unsigned width,unsigned height){if(screen_filter<3)eh_video_filter(pixels,width,height,screen_filter);else if(!shader_failed&&!eh_shader_apply(pixels,width,height,screen_filter-2)){shader_failed=1;eventf("{\"event\":\"error\",\"message\":\"This graphics device could not run the shader preset. Showing the original picture.\"}");}}
+static void presentation_filter(uint32_t *pixels,unsigned width,unsigned height){
+#ifndef _WIN32
+    if(eh_desktop_effects())return; /* The window draws them at the screen's resolution (present.c). */
+#endif
+    if(screen_filter<3)eh_video_filter(pixels,width,height,screen_filter);else if(!shader_failed&&!eh_shader_apply(pixels,width,height,screen_filter-2)){shader_failed=1;eventf("{\"event\":\"error\",\"message\":\"This graphics device could not run the shader preset. Showing the original picture.\"}");}}
 static int cached_keys[16];
 static int netplay_active;static uint16_t netplay_inputs[2];
 extern int eh_netplay_start(void);
@@ -212,10 +227,13 @@ static unsigned fast_forward_speed=200;
 static int fast_forward_mute=1;
 static volatile int menu_requested;
 static uint32_t *framebuffer;
-/* Frame buffers hold the largest frame the engine declares (at least 2048, at most 4096 a side): PCEE2 declares
+/* Frame buffers hold the largest frame the engine declares (at least 3840x2880, at most 4096 a side): PCEE2 declares
    2560x1920 for its 4x upscale. */
 #define FRAME_LIMIT 4096
-static unsigned frame_cap_w=2048,frame_cap_h=2048;
+/* What a running game can be set to: a PS1 game's 640x480 screens at 6x are 3840x2880. It was 2400x2048, and raising a
+   PS1 game's resolution while playing stopped its picture and then the game (2026-12-24). Pages nobody writes cost no
+   memory. */
+static unsigned frame_cap_w=3840,frame_cap_h=2880;
 static unsigned frame_width,frame_height;
 static const char *system_dir=".";
 /* Engines such as PCSX2 lay states out differently per renderer; say so instead of a generic failure. */
@@ -224,7 +242,7 @@ static const char *system_dir=".";
 #else
 #define WINDOWS_RENDERERS " or Vulkan"
 #endif
-#define SETTINGS_STATE_MESSAGE "This state was saved with different emulator settings (the renderer, for example). Switch them back in Game engines to load it."
+#define SETTINGS_STATE_MESSAGE "This state was saved with different emulator settings (the renderer, for example). Switch them back in Settings, Consoles, to load it."
 static char profile_dir[4096];
 static char option_keys[128][128],option_values[128][256];
 /* Engines that draw with the graphics card (OpenGL, glhost.c). */
@@ -235,20 +253,37 @@ static const char *callback_error;
 #ifndef _WIN32
 static int gpu_frame(unsigned width,unsigned height){(void)width;(void)height;return 0;}
 #endif
+static char engine_name[64]; /* retro_get_system_info name, known before the game is loaded */
 static struct retro_hw_render_callback hw;static int hw_active,hw_vk;static unsigned hw_d3d; /* RETRO_HW_CONTEXT_D3D11/_D3D12 when Direct3D draws */
 static uintptr_t RETRO_CALLCONV hw_framebuffer(void){return eh_gl_current_framebuffer();}
 static unsigned option_count;
 static char option_labels[128][256],choice_values[128][128][256],choice_labels[128][128][256];
 static unsigned choice_counts[128];
+/* SwanStation offers up to 16x, 10240x7680 for a 640x480 screen: more than a frame can hold here (FRAME_LIMIT), and a
+   game saved with 5x or more did not even start. 6x fills a 4K screen's height with such a screen. */
+#define PS1_SCALE_KEY "swanstation_GPU_ResolutionScale"
+#define PS1_SCALE_MAX 6
+static const char *allowed_value(const char *key,const char *value){return !strcmp(key,PS1_SCALE_KEY)&&atoi(value)>PS1_SCALE_MAX?"6":value;}
+/* What an engine declares as its largest picture can be far more than it draws (SwanStation: the console's whole video
+   memory, scaled). Past what a frame can hold, start from the picture it draws now; a larger one grows it (hw_frame). */
+static void bound_geometry(struct retro_game_geometry *g,unsigned w,unsigned h){
+    if(g->max_width<g->base_width||g->max_width>w)g->max_width=g->base_width;
+    if(g->max_height<g->base_height||g->max_height>h)g->max_height=g->base_height;
+}
 static void copy_choices(unsigned index,const char *label,const struct retro_core_option_value *values){
     snprintf(option_labels[index],256,"%s",label?label:option_keys[index]);choice_counts[index]=0;
     for(unsigned j=0;j<128&&values[j].value;j++){
+        if(allowed_value(option_keys[index],values[j].value)!=values[j].value)break; /* the rest is larger still */
         snprintf(choice_values[index][j],256,"%s",values[j].value);
         snprintf(choice_labels[index][j],256,"%s",values[j].label?values[j].label:values[j].value);choice_counts[index]++;
     }
 }
 static struct retro_game_geometry current_geometry;static int geometry_reported;
 static _Atomic float display_aspect;
+/* The picture's shape: display.aspect. "auto" is the console's own (what the engine reports), "pixels" square pixels. */
+static _Atomic float chosen_aspect; /* 0: the console's own */
+static float picture_aspect(void){float chosen=atomic_load(&chosen_aspect);return chosen<0?0:chosen>0?chosen:atomic_load(&display_aspect);}
+float eh_picture_aspect(void){return picture_aspect();}
 static struct retro_disk_control_callback disks;
 static int audio_volume=100,audio_muted;
 typedef void (RETRO_CALLCONV *cheat_set_fn)(unsigned,bool,const char*);
@@ -277,6 +312,7 @@ static const char *core_option(const char *key,const char *fallback){
 static int options_changed;
 static void set_option_override(const char *key,const char *value){
     if(!key[0]||strlen(key)>=128||strlen(value)>=256)return;
+    value=allowed_value(key,value);
     for(unsigned i=0;i<override_count;i++)if(!strcmp(key,override_keys[i])){
         if(strcmp(override_values[i],value)){snprintf(override_values[i],256,"%s",value);options_changed=1;}
         return;
@@ -289,7 +325,7 @@ static void load_option_overrides(void){
     while(override_count<256&&fgets(line,sizeof(line),f)){
         char key[128],value[256];
         if(sscanf(line," %127[^= \t] = \"%255[^\"]\"",key,value)==2){
-            snprintf(override_keys[override_count],128,"%s",key);snprintf(override_values[override_count],256,"%s",value);override_count++;}
+            snprintf(override_keys[override_count],128,"%s",key);snprintf(override_values[override_count],256,"%s",allowed_value(key,value));override_count++;}
     }
     fclose(f);
 }
@@ -390,7 +426,9 @@ static DWORD WINAPI watchdog_thread(LPVOID unused){(void)unused;watchdog_loop();
 #else
 static void *watchdog_thread(void *unused){(void)unused;watchdog_loop();return NULL;}
 #endif
-static void take_command(char *line){line[strcspn(line,"\r\n")]=0;char *text=line;if(!memcmp(text,"\xEF\xBB\xBF",3))text+=3; /* Tolerate a UTF-8 byte order mark. */if(text[0]){if(!strcmp(text,"quit"))quit_asked=1;queue_push(text);}}
+/* Who ends the game: the person ("quit" or "quit 1" from the launcher), or the launcher's end of the pipe closing. */
+static volatile int person_quit,launcher_gone;
+static void take_command(char *line){line[strcspn(line,"\r\n")]=0;char *text=line;if(!memcmp(text,"\xEF\xBB\xBF",3))text+=3; /* Tolerate a UTF-8 byte order mark. */if(text[0]){if(!strcmp(text,"quit"))quit_asked=1;if(!strcmp(text,"quit")||!strncmp(text,"quit ",5))person_quit=1;queue_push(text);}}
 static void read_commands(void){
     char line[8192];
 #ifdef _WIN32
@@ -410,7 +448,7 @@ static void read_commands(void){
     }
     if(used){line[used]=0;take_command(line);}
 #endif
-    quit_asked=1;queue_push("quit"); /* The launcher went away. */
+    launcher_gone=!person_quit;quit_asked=1;queue_push("quit"); /* The launcher went away. */
 }
 #ifdef _WIN32
 static DWORD WINAPI command_reader(LPVOID unused){(void)unused;read_commands();return 0;}
@@ -423,6 +461,7 @@ void eh_ra_set_core(const char *name,const char *version);
 int eh_ra_start(const char *args,const char *path,const void *data,size_t size,void *(*memory_data)(unsigned),size_t (*memory_size)(unsigned));
 void eh_ra_memory_map(const struct retro_memory_map *map);
 int eh_ra_temporal_safe(void);
+size_t eh_ra_rewind_size(void);int eh_ra_rewind_write(void *out,size_t size);void eh_ra_rewind_restore(const void *data,size_t size);
 void eh_ra_frame(void);void eh_ra_idle(void);void eh_ra_reset(void);int eh_ra_hardcore(void);int eh_ra_setting_allowed(const char *key,const char *value);void eh_ra_list(void);void eh_ra_shutdown(void);
 void eh_ra_load_progress(const char *state_path);int eh_ra_toast(char *out,size_t cap);
 /* One event line at a time: achievement events can arrive from network threads. */
@@ -442,7 +481,7 @@ static void eventf(const char *format,...){char line[2048];va_list args;va_start
 
 static void system_message(const char *format,...){
 #ifdef _WIN32
-    EnterCriticalSection(&paint_lock);va_list args;va_start(args,format);vsnprintf(system_notice,sizeof(system_notice),format,args);va_end(args);system_notice_until=now_ms()+2500;LeaveCriticalSection(&paint_lock);
+    EnterCriticalSection(&paint_lock);va_list args;va_start(args,format);vsnprintf(system_notice,sizeof(system_notice),format,args);va_end(args);system_notice_until=now_ms()+(double)eh_notice_ms(system_notice);LeaveCriticalSection(&paint_lock);
 #else
     /* The game window draws it (desktop.c): Android and Linux have no launcher-painted notice. */
     if(!show_window)return;char text[96];va_list args;va_start(args,format);vsnprintf(text,sizeof(text),format,args);va_end(args);eh_desktop_notice(text);
@@ -450,7 +489,7 @@ static void system_message(const char *format,...){
 }
 
 static void RETRO_CALLCONV core_log(enum retro_log_level level,const char *format,...){
-    (void)level;char buffer[2048];va_list args;va_start(args,format);vsnprintf(buffer,sizeof(buffer),format,args);va_end(args);fputs(buffer,stderr);
+    char buffer[2048];va_list args;va_start(args,format);vsnprintf(buffer,sizeof(buffer),format,args);va_end(args);eh_log_line(level>=RETRO_LOG_WARN,buffer);
 }
 
 /* Core-owned option definitions remain valid until the next registration. JSON output is escaped,
@@ -473,7 +512,7 @@ static void emit_properties(void){
         for(unsigned j=0;j<choice_counts[i];j++){if(j)putchar(',');putchar('[');json_string(choice_values[i][j]);putchar(',');json_string(choice_labels[i][j]);putchar(']');}
         printf("]}");
     }
-    printf("],\"runtime\":{\"controllerPorts\":%u,\"runaheadSupported\":%s,\"temporalSupported\":%s,\"rewind\":%s,\"runahead\":%s,\"rewindSteps\":%zu}}\n",controller_ports,runahead_supported&&eh_ra_temporal_safe()?"true":"false",temporal_supported&&eh_ra_temporal_safe()?"true":"false",rewind_enabled&&eh_ra_temporal_safe()?"true":"false",runahead_enabled&&eh_ra_temporal_safe()?"true":"false",eh_history_size());fflush(stdout);EVENT_UNLOCK();
+    printf("],\"runtime\":{\"controllerPorts\":%u,\"runaheadSupported\":%s,\"temporalSupported\":%s,\"rewindSupported\":%s,\"rewindReason\":\"%s\",\"rewind\":%s,\"runahead\":%s,\"rewindSteps\":%zu}}\n",controller_ports,runahead_supported&&eh_ra_temporal_safe()?"true":"false",temporal_supported&&eh_ra_temporal_safe()?"true":"false",*rewind_reason()?"false":"true",rewind_reason(),rewind_enabled?"true":"false",runahead_enabled&&eh_ra_temporal_safe()?"true":"false",eh_history_size());fflush(stdout);EVENT_UNLOCK();
 }
 static int has_input_focus(void);
 static int pad_focus(void);
@@ -516,8 +555,8 @@ static void core_message(const char *text){if(text&&*text)fprintf(stderr,"Engine
 static void report_frame_time(void){
     if(!frame_time.callback)return;
     double now=now_ms();retro_usec_t usec=frame_time.reference;
-    if(!speculating&&!fast_forward&&frame_time_last>0){double elapsed=(now-frame_time_last)*1000.0;if(elapsed>0&&elapsed<(double)frame_time.reference*8)usec=(retro_usec_t)elapsed;}
-    if(!speculating)frame_time_last=now;
+    if(!speculating&&!rewinding&&!fast_forward&&frame_time_last>0){double elapsed=(now-frame_time_last)*1000.0;if(elapsed>0&&elapsed<(double)frame_time.reference*8)usec=(retro_usec_t)elapsed;}
+    if(!speculating&&!rewinding)frame_time_last=now;
     frame_time.callback(usec);
 }
 static int apply_av_info(const struct retro_system_av_info *next){
@@ -528,8 +567,7 @@ static int apply_av_info(const struct retro_system_av_info *next){
        grow past them; engines that need more declare it in their first description. */
     if(!g->base_width||!g->base_height||g->base_width>frame_cap_w||g->base_height>frame_cap_h)return 0;
     struct retro_game_geometry geometry=*g;
-    if(geometry.max_width<geometry.base_width||geometry.max_width>frame_cap_w)geometry.max_width=frame_cap_w;
-    if(geometry.max_height<geometry.base_height||geometry.max_height>frame_cap_h)geometry.max_height=frame_cap_h;
+    bound_geometry(&geometry,frame_cap_w,frame_cap_h);
     if(hw_active&&!hw_d3d&&!hw_vk&&(geometry.max_width!=live_av->geometry.max_width||geometry.max_height!=live_av->geometry.max_height)&&!eh_gl_framebuffer(geometry.max_width,geometry.max_height,hw.depth,hw.stencil))return 0;
     double rate=next->timing.sample_rate;int rate_changed=rate!=live_av->timing.sample_rate;
     live_av->geometry=geometry;live_av->timing=next->timing;
@@ -542,12 +580,12 @@ static int apply_av_info(const struct retro_system_av_info *next){
 #endif
     }
 #ifdef _WIN32
-    if(refresh_ms>0)vsync_mode=!gpu_present&&fabs(1000.0/refresh_ms/next->timing.fps-1.0)<0.01;
+    if(refresh_ms>0){vsync_fits=!gpu_present&&fabs(1000.0/refresh_ms/next->timing.fps-1.0)<0.01;vsync_mode=vsync_fits&&limit_every==1;}
 #endif
     fprintf(stderr,"Engine changed its picture or timing: %ux%u, %.3f fps, %.0f Hz\n",geometry.base_width,geometry.base_height,next->timing.fps,rate);
     return 1;
 }
-static bool rumble_callback(unsigned port,enum retro_rumble_effect effect,uint16_t strength){return !speculating&&pad_focus()&&eh_pad_rumble(port,(unsigned)effect,strength);}
+static bool rumble_callback(unsigned port,enum retro_rumble_effect effect,uint16_t strength){return !speculating&&!rewinding&&pad_focus()&&eh_pad_rumble(port,(unsigned)effect,strength);}
 /* SET_CONTENT_INFO_OVERRIDE: an engine may ask for some file types in memory although it reads others itself
    (Beetle PCE: HuCards in memory, CD images by path). Extensions are kept lowercase, "|"-separated. */
 static struct{char extensions[128];bool need_fullpath;} content_overrides[16];
@@ -701,7 +739,8 @@ static bool environment(unsigned cmd,void *data){
     case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:eh_ra_memory_map(data);return true;
     /* Android has only OpenGL ES; engines that ask first (Dolphin, Citra) then request it instead of desktop OpenGL. */
 #ifdef __ANDROID__
-    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:*(unsigned*)data=RETRO_HW_CONTEXT_OPENGLES_VERSION;return true;
+    /* PPSSPP knows only the plain ES 3 name; with the versioned one its "auto" quietly draws in software. */
+    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:*(unsigned*)data=!strcmp(engine_name,"PPSSPP")?RETRO_HW_CONTEXT_OPENGLES3:RETRO_HW_CONTEXT_OPENGLES_VERSION;return true;
 #else
     case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER:*(unsigned*)data=RETRO_HW_CONTEXT_OPENGL_CORE;return true;
 #endif
@@ -808,6 +847,18 @@ static bool environment(unsigned cmd,void *data){
 }
 /* A frame the engine drew on the graphics card: shown there (gpu_present) or read back into the frame buffer. */
 static int vk_pending;static unsigned vk_pending_w,vk_pending_h;
+#ifndef _WIN32
+/* Linux and Android: an OpenGL or Vulkan engine's frames stay on the graphics card (gpu_share) and the window draws them. The
+   newest is shared_frame while frame_on_gpu is set; picture_fetch brings its pixels into the frame buffer for what
+   needs them (the pause menu's picture, state previews, the loading card). */
+static int gpu_share,frame_on_gpu;static eh_shared_frame shared_frame;
+static void picture_fetch(void){
+    unsigned w=0,h=0;if(!frame_on_gpu)return;
+    if(hw_vk?eh_vk_capture(framebuffer,&w,&h):eh_gl_capture(framebuffer,&w,&h)){frame_width=w;frame_height=h;}
+}
+#else
+static void picture_fetch(void){}
+#endif
 static void hw_frame(unsigned width,unsigned height){
     if(!hw_active)return;
     if(gpu_present){
@@ -816,6 +867,18 @@ static void hw_frame(unsigned width,unsigned height){
     }
     /* A frame larger than the engine declared: grow the picture, so the next ones fit (this one is skipped). */
     if(!hw_vk&&!hw_d3d&&width&&height&&width<=4096&&height<=4096)eh_gl_fit(width,height,hw.depth,hw.stencil);
+#ifndef _WIN32
+    if(gpu_share&&width&&height&&width<=frame_cap_w&&height<=frame_cap_h){
+        if(!hw_vk)eh_desktop_share_unused(&shared_frame); /* eh_vk_share does it itself, once there is a new picture */
+        int shared=hw_vk?eh_vk_share(width,height,&shared_frame):eh_gl_share(width,height,hw.bottom_left_origin,&shared_frame);
+        if(!shared&&hw_vk)return; /* no new picture this time */
+        if(shared>0){
+            frame_width=width;frame_height=height;frame_on_gpu=1;frame_ready=1;if(!speculating&&!rewinding)video_frames++;return;
+        }
+        eh_desktop_share_unused(&shared_frame);
+        gpu_share=0;frame_on_gpu=0;fprintf(stderr,"The engine's picture could not be shared with the window; frames are read back\n");
+    }
+#endif
     /* A frame drawn by the graphics card: read it back into the frame buffer every other engine uses. */
     /* The copy runs one frame behind, so the CPU never waits for the graphics card. */
     unsigned w=0,h=0;int got=width&&height&&width<=frame_cap_w&&height<=frame_cap_h?(hw_vk?eh_vk_read(width,height,framebuffer,&w,&h):hw_d3d?eh_d3d_read(width,height,framebuffer,&w,&h):eh_gl_read(width,height,hw.bottom_left_origin,framebuffer,&w,&h)):-1;
@@ -832,9 +895,12 @@ static void hw_frame(unsigned width,unsigned height){
     read_failures=0;
     if(!got)return;
     frame_width=w;frame_height=h;
-    for(size_t i=0,n=(size_t)w*h;i<n;i+=97)if(!speculating)frame_hash=(frame_hash^framebuffer[i])*16777619u; /* Sampled. */
-    if(!speculating)video_frames++;
+    for(size_t i=0,n=(size_t)w*h;i<n;i+=97)if(!speculating&&!rewinding)frame_hash=(frame_hash^framebuffer[i])*16777619u; /* Sampled. */
+    if(!speculating&&!rewinding)video_frames++;
     frame_ready=1;
+#ifndef _WIN32
+    frame_on_gpu=0;
+#endif
 }
 /* One engine frame; a Vulkan picture it delivered is taken once its drawing has been submitted. */
 static void (RETRO_CALLCONV *engine_run)(void); /* the engine's retro_run, set once it is loaded */
@@ -842,6 +908,19 @@ static void RETRO_CALLCONV run_engine(void){
     vk_pending=0;
     engine_run();
     if(vk_pending){vk_pending=0;hw_frame(vk_pending_w,vk_pending_h);}
+}
+/* One row of an engine's picture as 0x00RRGGBB. Plain loops, one a format, that compilers turn into vector code. The
+   multiplications give exactly x*255/31 and x*255/63 (rounded down) for every 5 and 6 bit value. */
+static void row_xrgb8888(uint32_t *restrict out,const uint8_t *restrict in,unsigned width){
+    for(unsigned x=0;x<width;x++){uint32_t v;memcpy(&v,in+(size_t)x*4,4);out[x]=v&0xffffffu;}
+}
+static void row_rgb565(uint32_t *restrict out,const uint8_t *restrict in,unsigned width){
+    for(unsigned x=0;x<width;x++){uint16_t v;memcpy(&v,in+(size_t)x*2,2);uint32_t p=v;
+        out[x]=((((p>>11)&31)*1053u>>7)<<16)|((((p>>5)&63)*4145u>>10)<<8)|((p&31)*1053u>>7);}
+}
+static void row_rgb1555(uint32_t *restrict out,const uint8_t *restrict in,unsigned width){
+    for(unsigned x=0;x<width;x++){uint16_t v;memcpy(&v,in+(size_t)x*2,2);uint32_t p=v;
+        out[x]=((((p>>10)&31)*1053u>>7)<<16)|((((p>>5)&31)*1053u>>7)<<8)|((p&31)*1053u>>7);}
 }
 static void video(const void *data,unsigned width,unsigned height,size_t pitch){
     /* Duplicate of the previous frame: show it again, so pacing stays one frame per frame. */
@@ -869,15 +948,16 @@ static void video(const void *data,unsigned width,unsigned height,size_t pitch){
         snprintf(reason,sizeof(reason),"The engine sent an unusable picture: %s%ux%u, %zu bytes a row (limit %ux%u)",data==RETRO_HW_FRAME_BUFFER_VALID?"a graphics-card frame without a graphics context, ":"",width,height,pitch,frame_cap_w,frame_cap_h);
         callback_error=reason;fault=1;quit=1;return;}
     frame_width=width;frame_height=height;
-    for(unsigned y=0;y<height;y++)for(unsigned x=0;x<width;x++){
-        const uint8_t *p=(const uint8_t*)data+y*pitch+x*bpp;uint32_t rgb;
-        if(bpp==4){memcpy(&rgb,p,4);rgb&=0xffffff;}else{uint16_t v;memcpy(&v,p,2);unsigned r,g,b;
-            if(pixel_format==RETRO_PIXEL_FORMAT_RGB565){r=(v>>11)&31;g=(v>>5)&63;b=v&31;rgb=((r*255/31)<<16)|((g*255/63)<<8)|(b*255/31);}
-            else{r=(v>>10)&31;g=(v>>5)&31;b=v&31;rgb=((r*255/31)<<16)|((g*255/31)<<8)|(b*255/31);}}
-        framebuffer[y*width+x]=rgb;if(!speculating)frame_hash=(frame_hash^rgb)*16777619u;
-    }
-    if(!speculating)video_frames++;
+    void (*convert)(uint32_t *restrict,const uint8_t *restrict,unsigned)=bpp==4?row_xrgb8888:pixel_format==RETRO_PIXEL_FORMAT_RGB565?row_rgb565:row_rgb1555;
+    for(unsigned y=0;y<height;y++)convert(framebuffer+(size_t)y*width,(const uint8_t*)data+y*pitch,width);
+    /* The checksum compares two players' pictures online, and runs without a window (tests). Nothing reads it in an
+       ordinary game, where it cost a multiplication a pixel that no compiler can do in parallel. */
+    if(!speculating&&!rewinding&&(!show_window||netplay_active))for(size_t i=0,n=(size_t)width*height;i<n;i++)frame_hash=(frame_hash^framebuffer[i])*16777619u;
+    if(!speculating&&!rewinding)video_frames++;
     frame_ready=1;
+#ifndef _WIN32
+    frame_on_gpu=0;
+#endif
 }
 #ifdef _WIN32
 static void ring_put(int16_t l,int16_t r){if(ring_count>=RING_FRAMES)return;size_t i=(ring_read+ring_count)%RING_FRAMES;audio_ring[i*2]=l;audio_ring[i*2+1]=r;ring_count++;}
@@ -887,7 +967,7 @@ static double now_ms(void);
    at the next write, so its length is a lower bound. */
 static unsigned window_gaps,window_frames;static double window_start,window_gap_ms,gap_started,queue_min=1e9,queue_max;
 static void audio_submit(void){double started=now_ms();
-    if(frames_submitted&&!gap_started&&!fast_forward&&!paused&&!audio_priming){
+    if(frames_submitted&&!gap_started&&!fast_forward&&!rewinding&&!paused&&!audio_priming){
         int playing=0;for(unsigned k=0;k<BLOCKS;k++)if(audio_headers[k].dwFlags&WHDR_INQUEUE){playing=1;break;}
         if(!playing){gap_started=started;audio_gaps++;window_gaps++;}
     }
@@ -936,6 +1016,14 @@ static void audio_reprime(void){
     resample_pos=0;eh_stretch_reset();audio_tempo=1.0;
     LeaveCriticalSection(&audio_lock);audio_reset_window();
 }
+/* Forgets the sound not heard yet: the game jumped to another moment. */
+static void audio_flush(void){
+    if(!wave)return;
+    if(audio_prime_enabled){audio_reprime();return;}
+    EnterCriticalSection(&audio_lock);
+    waveOutReset(wave);ring_count=ring_read=0;frames_submitted=position_base=last_position=0;gap_started=0;resample_pos=0;eh_stretch_reset();audio_tempo=1.0;
+    LeaveCriticalSection(&audio_lock);audio_reset_window();
+}
 /* Milliseconds of sound written but not yet heard, from the device's own play position. */
 static double audio_queued_ms(void){
     MMTIME t;memset(&t,0,sizeof(t));t.wType=TIME_SAMPLES;waveOutGetPosition(wave,&t,sizeof(t));
@@ -973,7 +1061,7 @@ static DWORD WINAPI audio_loop(LPVOID unused){
 #endif
 static int settling; /* finishing a battery save before closing (settle_save): no sound, no input */
 static size_t audio_batch(const int16_t *data,size_t frames){
-    if(speculating||settling)return frames;
+    if(speculating||settling||rewinding)return frames;
     if(!data||frames>1024*1024){callback_error="The engine sent unusable sound data";fault=1;quit=1;return 0;}
     audio_frames+=frames;
 #ifdef _WIN32
@@ -989,7 +1077,7 @@ static size_t audio_batch(const int16_t *data,size_t frames){
         SetEvent(audio_wake);
     }
 #else
-    if(show_window)eh_desktop_audio(data,frames,audio_volume,audio_muted||(fast_forward&&fast_forward_mute),fast_forward?fast_forward_speed:100);
+    if(show_window)eh_desktop_audio(data,frames,audio_volume,audio_muted||(fast_forward&&fast_forward_mute));
 #endif
     return frames;
 }
@@ -1100,7 +1188,9 @@ int eh_pause_hint_visible(void){return hint_now()<atomic_load(&pause_hint_until)
 int eh_fast_forward_on(void){return fast_forward;}
 /* Milliseconds the hint stays on screen (0 when hidden), for the SDL presenter's fade-out. */
 long eh_pause_hint_left_ms(void){uint64_t now=hint_now(),until=atomic_load(&pause_hint_until);return until>now?(long)(until-now):0;}
-static void input_poll(void){if(speculating)return;polls++;
+static void read_inputs(void);
+static void input_poll(void){if(speculating||rewinding)return;polls++;read_inputs();}
+static void read_inputs(void){
 #ifdef _WIN32
     double t0=now_ms();eh_pad_read(&pad);ms_input=now_ms()-t0;
 #else
@@ -1110,6 +1200,9 @@ static void input_poll(void){if(speculating)return;polls++;
         int activity=0;for(unsigned port=0;port<4;port++){eh_pad input;eh_pad_read_port(port,&input);if(input.buttons||abs(input.lx)>8000||abs(input.ly)>8000||abs(input.rx)>8000||abs(input.ry)>8000)activity=1;}
         if(activity){pause_hint_offered=1;atomic_store(&pause_hint_until,hint_now()+5000);eventf("{\"event\":\"pause-hint\"}");}
     }
+    /* Select + R2 runs the game fast for as long as it is held. */
+    static int fast_held;int fast=controlled&&!paused&&pad_focus()&&(eh_pad_gestures()&16);
+    if(fast!=fast_held){fast_held=fast;queue_push(fast?"fast-forward-hold 1":"fast-forward-hold 0");}
     static int previous_keys[21];
     for(unsigned i=0;i<21;i++){
         int down=system_keys[i]&&physical_key(system_keys[i]);
@@ -1145,6 +1238,7 @@ static void input_poll(void){if(speculating)return;polls++;
 static int key_down(unsigned id){if(speculating)return id<16?cached_keys[id]:0;return id<16&&key_map[id]&&!system_key(key_map[id])&&physical_key(key_map[id]);}
 #ifdef _WIN32
 /* The mouse on the picture, as a Libretro pointer: -32767..32767 across the frame, pressed with the left button. */
+static int rewind_pressed;static int over_rewind_button(int client_x,int client_y);
 static int16_t pointer_state(unsigned id){
     POINT p;
     if(split_frame((unsigned)view_nds_layout)){
@@ -1163,7 +1257,7 @@ static int16_t pointer_state(unsigned id){
     switch(id){
     case RETRO_DEVICE_ID_POINTER_X:return inside?(int16_t)(x*65534/w-32767):-32768;
     case RETRO_DEVICE_ID_POINTER_Y:return inside?(int16_t)(y*65534/h-32767):-32768;
-    case RETRO_DEVICE_ID_POINTER_PRESSED:return inside&&(GetAsyncKeyState(VK_LBUTTON)&0x8000)?1:0;
+    case RETRO_DEVICE_ID_POINTER_PRESSED:return inside&&!rewind_pressed&&!over_rewind_button(p.x,p.y)&&(GetAsyncKeyState(VK_LBUTTON)&0x8000)?1:0;
     case RETRO_DEVICE_ID_POINTER_COUNT:return 1;
     default:return 0;}
 }
@@ -1179,7 +1273,7 @@ int eh_netplay_cancelled(void){
     return quit;
 }
 static int16_t input_state(unsigned port,unsigned device,unsigned index,unsigned id){
-    if(settling)return device==RETRO_DEVICE_POINTER&&id!=RETRO_DEVICE_ID_POINTER_PRESSED&&id!=RETRO_DEVICE_ID_POINTER_COUNT?-32768:0;
+    if(settling||rewinding)return device==RETRO_DEVICE_POINTER&&id!=RETRO_DEVICE_ID_POINTER_PRESSED&&id!=RETRO_DEVICE_ID_POINTER_COUNT?-32768:0;
     if(netplay_active){if(port>1||device!=RETRO_DEVICE_JOYPAD||index)return 0;return id==RETRO_DEVICE_ID_JOYPAD_MASK?(int16_t)netplay_inputs[port]:id<16&&(netplay_inputs[port]>>id&1);}
     if(diagnostic_mode&&diagnostic_mask>=0&&!port&&device==RETRO_DEVICE_JOYPAD&&!index)
         return id==RETRO_DEVICE_ID_JOYPAD_MASK?(int16_t)diagnostic_mask:id<16&&(diagnostic_mask>>id&1);
@@ -1207,6 +1301,7 @@ static int16_t input_state(unsigned port,unsigned device,unsigned index,unsigned
 }
 /* Player settings the launcher sends with "set <name> <value>" before the first frame (or at any time). */
 static int integer_scaling,smooth_scaling;
+static int scale_mode; /* EH_SCALE_* (present.h); smooth_scaling where only two ways exist */
 #ifdef _WIN32
 static void overlay_box(HDC dc,const RECT *box,COLORREF background,COLORREF border,int radius){
     HGDIOBJ brush=SelectObject(dc,GetStockObject(DC_BRUSH)),pen=SelectObject(dc,GetStockObject(DC_PEN));
@@ -1227,7 +1322,11 @@ static void overlay_text(HDC dc,const char *text,RECT bounds,HFONT font,COLORREF
    achievements client. Challenge badges disappear as soon as its official evaluator clears the challenge. */
 static void overlay_achievements(HDC dc,int x,int y,int width,int height){
     if(width<160||height<120)return;
-    int saved=SaveDC(dc),margin=width<640?12:24;
+    int saved=SaveDC(dc);
+    /* Everything below is measured for a picture up to 1080 lines high and drawn larger on 2K, 4K and larger screens. */
+    float grow=eh_overlay_scale((float)height);
+    if(grow>1.0f&&SetGraphicsMode(dc,GM_ADVANCED)){XFORM larger={grow,0,0,grow,(FLOAT)x,(FLOAT)y};if(SetWorldTransform(dc,&larger)){width=(int)(width/grow);height=(int)(height/grow);x=y=0;}}
+    int margin=width<640?12:24;
     int notification_y=y+margin;
     int measured=eh_fps_overlay();if(measured>=0){char value[40];snprintf(value,sizeof(value),"%.1f FPS",measured/1000.0);RECT bounds={x+width-margin-100,y+margin,x+width-margin,y+margin+30};overlay_box(dc,&bounds,RGB(8,18,32),RGB(45,140,205),7);HFONT font=CreateFontW(17,0,0,0,FW_MEDIUM,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");bounds.left+=10;bounds.top+=5;overlay_text(dc,value,bounds,font,RGB(225,241,255));DeleteObject(font);}
 
@@ -1237,8 +1336,19 @@ static void overlay_achievements(HDC dc,int x,int y,int width,int height){
         overlay_box(dc,&hint,RGB(8,18,32),RGB(45,140,205),10);
         HFONT font=CreateFontW(width<640?15:18,0,0,0,FW_MEDIUM,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
         RECT text={hint.left+14,hint.top+10,hint.right-12,hint.top+30};
-        overlay_text(dc,"Segure Select",text,font,RGB(225,241,255));text.top+=23;text.bottom+=23;overlay_text(dc,"para abrir o menu de pausa.",text,font,RGB(225,241,255));DeleteObject(font);
+        overlay_text(dc,"Hold SELECT or press Esc",text,font,RGB(225,241,255));text.top+=23;text.bottom+=23;overlay_text(dc,"to open the pause menu.",text,font,RGB(225,241,255));DeleteObject(font);
         notification_y=hint.bottom+10;
+    }
+    if(rewind_armed&&!paused){
+        float bx,by,bw,bh;eh_rewind_button((float)width,(float)height,&bx,&by,&bw,&bh);
+        RECT box={x+(int)bx,y+(int)by,x+(int)(bx+bw),y+(int)(by+bh)};
+        overlay_box(dc,&box,rewinding?RGB(0,96,160):RGB(8,18,32),rewinding?RGB(0,174,255):RGB(45,140,205),8);
+        HBRUSH arrow=CreateSolidBrush(RGB(225,241,255));HGDIOBJ old_brush=SelectObject(dc,arrow),old_pen=SelectObject(dc,GetStockObject(NULL_PEN));
+        int middle=(box.top+box.bottom)/2;
+        for(int i=0;i<2;i++){POINT p[3]={{box.left+12+i*10,middle},{box.left+22+i*10,middle-7},{box.left+22+i*10,middle+7}};Polygon(dc,p,3);}
+        SelectObject(dc,old_pen);SelectObject(dc,old_brush);DeleteObject(arrow);
+        HFONT font=CreateFontW(17,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+        RECT text={box.left+40,middle-9,box.right-6,middle+11};overlay_text(dc,"REWIND",text,font,RGB(225,241,255));DeleteObject(font);
     }
     eh_ra_notification_t notification;
     if(eh_ra_notification(&notification)){
@@ -1308,13 +1418,25 @@ static void overlay_achievements(HDC dc,int x,int y,int width,int height){
     }
     if(system_notice[0]&&now_ms()<system_notice_until){
         int font_height=height/40;if(font_height<16)font_height=16;if(font_height>24)font_height=24;
-        int card_width=width-2*margin;if(card_width>340)card_width=340;
+        int most=strlen(system_notice)>30?560:340,card_width=width-2*margin;if(card_width>most)card_width=most;
         RECT card={x+margin,y+height-margin-font_height-28,x+margin+card_width,y+height-margin};
         overlay_box(dc,&card,RGB(8,18,32),RGB(42,75,111),8);
         HFONT font=CreateFontW(font_height,0,0,0,FW_SEMIBOLD,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
         RECT line={card.left+14,card.top+12,card.right-12,card.bottom-8};overlay_text(dc,system_notice,line,font,RGB(230,242,255));DeleteObject(font);
     }
     RestoreDC(dc,saved);
+}
+/* The rewind button drawn above: under the mouse (client pixels), and held down. A press counts from where it began. */
+static int over_rewind_button(int client_x,int client_y){
+    LONG width=view_w,height=view_h;if(!rewind_armed||width<160||height<120)return 0;
+    float x,y,w,h;eh_rewind_button((float)width,(float)height,&x,&y,&w,&h);
+    float px=(float)(client_x-view_x),py=(float)(client_y-view_y);return px>=x&&py>=y&&px<x+w&&py<y+h;
+}
+static int overlay_rewind_held(void){
+    static int was_down;POINT p;int down=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
+    if(!down||!has_input_focus())rewind_pressed=0;
+    else if(!was_down)rewind_pressed=window&&GetCursorPos(&p)&&ScreenToClient(window,&p)&&over_rewind_button(p.x,p.y);
+    was_down=down;return rewind_pressed;
 }
 /* Draws a frame aspect-correct and fills only the bars around it. */
 /* aspect 0: the frame's own shape (a detached DS screen). bottom: the detached bottom-screen window, which has no
@@ -1332,8 +1454,13 @@ static void present_frame(HWND hwnd,HDC dc,const uint32_t *pixels,unsigned frame
     if(bezel){DeleteObject(frame_brush);if(x>=6){HBRUSH accent=CreateSolidBrush(bezel==2?RGB(135,50,190):RGB(30,100,190));RECT left={x-4,y,x-2,y+dh},right={x+dw+2,y,x+dw+4,y+dh};FillRect(dc,&left,accent);FillRect(dc,&right,accent);DeleteObject(accent);}}
 
     BITMAPINFO bi;memset(&bi,0,sizeof(bi));bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);bi.bmiHeader.biWidth=frame_width;bi.bmiHeader.biHeight=-(int)frame_height;bi.bmiHeader.biPlanes=1;bi.bmiHeader.biBitCount=32;bi.bmiHeader.biCompression=BI_RGB;
-    SetStretchBltMode(dc,smooth_scaling?HALFTONE:COLORONCOLOR);if(smooth_scaling)SetBrushOrgEx(dc,0,0,NULL);
-    StretchDIBits(dc,x,y,dw,dh,0,0,frame_width,frame_height,pixels,&bi,DIB_RGB_COLORS,SRCCOPY);
+    unsigned row=0;const uint32_t *enlarged=scale_mode>EH_SCALE_SMOOTH&&dw>0&&dh>0?eh_d3d_scale(bottom,pixels,frame_width,frame_height,scale_mode,(unsigned)dw,(unsigned)dh,&row):NULL;
+    if(enlarged){
+        bi.bmiHeader.biWidth=(LONG)row;bi.bmiHeader.biHeight=-(LONG)dh;SetDIBitsToDevice(dc,x,y,(DWORD)dw,(DWORD)dh,0,0,0,(UINT)dh,enlarged,&bi,DIB_RGB_COLORS);eh_d3d_scale_done();
+    }else{
+        SetStretchBltMode(dc,smooth_scaling?HALFTONE:COLORONCOLOR);if(smooth_scaling)SetBrushOrgEx(dc,0,0,NULL);
+        StretchDIBits(dc,x,y,dw,dh,0,0,frame_width,frame_height,pixels,&bi,DIB_RGB_COLORS,SRCCOPY);
+    }
     if(!bottom)overlay_achievements(dc,x,y,dw,dh);
 }
 /* Compose game and achievements offscreen, then commit once. Drawing the game directly to
@@ -1358,7 +1485,7 @@ static void present(HWND hwnd,HDC dc,const uint32_t *pixels,unsigned width,unsig
         present_into(&game_canvas,hwnd,dc,pixels,width,half,layout,0,0);
         HDC other=GetDC(bottom_window);
         if(other){present_into(&bottom_canvas,bottom_window,other,pixels+(size_t)half*width,width,half,layout,0,1);ReleaseDC(bottom_window,other);}
-    }else present_into(&game_canvas,hwnd,dc,pixels,width,height,layout,atomic_load(&display_aspect),0);
+    }else present_into(&game_canvas,hwnd,dc,pixels,width,height,layout,picture_aspect(),0);
     LeaveCriticalSection(&paint_lock);
 }
 /* Opens or closes the detached bottom-screen window; called on the thread that owns the game window. */
@@ -1381,7 +1508,7 @@ static void set_detached_bottom(int on){
 static uint32_t *slots[QUEUE_SLOTS];static unsigned slot_w[QUEUE_SLOTS],slot_h[QUEUE_SLOTS],slot_layout[QUEUE_SLOTS];
 static unsigned q_read,q_count,shown=QUEUE_SLOTS;
 static CRITICAL_SECTION frame_lock;static HANDLE frame_taken,presenter;static volatile LONG presenter_stop;
-static double last_fresh_ms;static unsigned presented;
+static double last_fresh_ms;
 static unsigned queued_frames(void){EnterCriticalSection(&frame_lock);unsigned c=q_count;LeaveCriticalSection(&frame_lock);return c;}
 /* Copies the newest frame into a free slot; never touches the slot on screen. Returns 0 when the queue is full. */
 static int queue_frame(void){
@@ -1398,7 +1525,7 @@ static int queue_frame(void){
 static CRITICAL_SECTION overlay_lock;static uint32_t *overlay_pixels;static unsigned overlay_w,overlay_h;static int overlay_has,overlay_changed;
 static void render_overlay(void){
     static HDC dc;static HBITMAP bitmap;static HGDIOBJ original;static uint32_t *bits;static unsigned bw,bh;
-    unsigned w=(unsigned)view_w,h=(unsigned)view_h;if(w<160||h<120||w>4096||h>4096)return;
+    unsigned w=(unsigned)view_w,h=(unsigned)view_h;if(w<160||h<120||w>7680||h>4320)return;
     if(!dc){HDC screen=GetDC(NULL);dc=CreateCompatibleDC(screen);ReleaseDC(NULL,screen);if(!dc)return;}
     if(bw!=w||bh!=h){
         if(bitmap){SelectObject(dc,original);DeleteObject(bitmap);bitmap=NULL;bits=NULL;}
@@ -1430,7 +1557,7 @@ static DWORD WINAPI present_loop(LPVOID unused){
         if(!fresh){
             /* A refresh with no new frame is a visible stutter, unless the game is paused or between modes. */
             double now=now_ms();
-            if(!paused&&!fast_forward&&!repeat_reset&&last_fresh_ms>0&&now-last_fresh_ms>1.5*refresh_ms&&presented>30){
+            if(!paused&&!fast_forward&&!repeat_reset&&last_fresh_ms>0&&now-last_fresh_ms>1.5*refresh_ms*limit_every&&presented>30){
                 double gap=now-last_fresh_ms;if(gap>worst_frame_ms)worst_frame_ms=gap;
                 if(hitches<16)snprintf(hitch_log[hitches],sizeof(hitch_log[0]),"repeated frame after %u: %.1f ms without a new frame (emulate %.1f, audio wait %.1f)",presented,gap,ms_run,ms_audio_wait);
                 hitches++;last_fresh_ms=now; /* Count each stall once. */
@@ -1450,17 +1577,18 @@ static int gpu_frame(unsigned width,unsigned height){
     /* Never wait for the display here: this runs inside the engine's frame, and the PS2 CPU waits with it. The flip
        model shows the newest frame at each refresh without tearing; the sound card paces emulation. */
     /* Achievements and notices are drawn over the picture on both GPU paths. */
-    int shown=hw_vk?eh_vk_present(width,height,smooth_scaling,integer_scaling,overlay_has?overlay_pixels:NULL,overlay_w,overlay_h,overlay_changed,&vx,&vy,&vw,&vh)
-        :eh_d3d_present(width,height,atomic_load(&display_aspect),0,smooth_scaling,integer_scaling,overlay_has?overlay_pixels:NULL,overlay_w,overlay_h,overlay_changed,&vx,&vy,&vw,&vh);
-    overlay_changed=0;
+    int shown=hw_vk?eh_vk_present(width,height,picture_aspect(),scale_mode,integer_scaling,overlay_has?overlay_pixels:NULL,overlay_w,overlay_h,overlay_changed,&vx,&vy,&vw,&vh)
+        :eh_d3d_present(width,height,picture_aspect(),0,scale_mode,integer_scaling,overlay_has?overlay_pixels:NULL,overlay_w,overlay_h,overlay_changed,&vx,&vy,&vw,&vh);
+    if(show_turn)overlay_changed=0;
     LeaveCriticalSection(&overlay_lock);
     if(shown<0)return -1;
     if(vw&&vh){view_x=vx;view_y=vy;view_w=vw;view_h=vh;}
     frame_width=width;frame_height=height;
-    if(speculating)return 1;
+    if(speculating||rewinding)return 1;
     video_frames++;
+    if(!show_turn)return 1; /* kept for a screenshot, not shown (the FPS limit) */
     double now=now_ms();
-    if(!paused&&!fast_forward&&!repeat_reset&&last_fresh_ms>0&&presented>30&&now-last_fresh_ms>1.5*refresh_ms){
+    if(!paused&&!fast_forward&&!repeat_reset&&last_fresh_ms>0&&presented>30&&now-last_fresh_ms>1.5*refresh_ms*limit_every){
         double gap=now-last_fresh_ms;if(gap>worst_frame_ms)worst_frame_ms=gap;hitches++;
     }
     if(repeat_reset)repeat_reset=0;
@@ -1518,7 +1646,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l){
     }
     if(msg==WM_LBUTTONDBLCLK){
         int x=(short)LOWORD(l),y=(short)HIWORD(l);
-        if(!paused&&x>=view_x&&y>=view_y&&x<view_x+view_w&&y<view_y+view_h&&!nds_touch_at(x,y)){
+        if(!paused&&x>=view_x&&y>=view_y&&x<view_x+view_w&&y<view_y+view_h&&!nds_touch_at(x,y)&&!over_rewind_button(x,y)){
             if(embedded)eventf("{\"event\":\"fullscreen-toggle\"}");
             else{
                 static WINDOWPLACEMENT placement;static LONG_PTR style;static int fullscreen;
@@ -1558,7 +1686,7 @@ static int write_atomic(const char *path,const void *data,size_t size,int keep_b
 static void put32(uint8_t *p,uint32_t v){p[0]=v;p[1]=v>>8;p[2]=v>>16;p[3]=v>>24;}
 /* The current frame as a 24-bit BMP, at the core's native resolution. */
 static uint8_t *capture_bmp(size_t *out_size){
-    *out_size=0;
+    *out_size=0;picture_fetch();
     if(gpu_present){unsigned w=0,h=0;if(hw_vk?eh_vk_capture(framebuffer,&w,&h):eh_d3d_capture(framebuffer,&w,&h)){frame_width=w;frame_height=h;}}
     if(!frame_width||!frame_height)return NULL;
     size_t row=((size_t)frame_width*3+3)&~(size_t)3,size=54+row*frame_height;uint8_t *bmp=calloc(1,size);if(!bmp)return NULL;
@@ -1570,6 +1698,21 @@ static int write_bmp(const char *path){
     size_t size;uint8_t *bmp=capture_bmp(&size);if(!bmp)return 0;
     int ok=write_atomic(path,bmp,size,0);free(bmp);return ok;
 }
+#include "rewind.h"
+/* Before each frame: whether its picture is shown (the FPS limit). Going back in time shows every picture. */
+static void limit_turn(double fps){
+    unsigned every=1;
+    if(fps_limit<60&&!rewinding){int n=(int)ceil(fps*(fast_forward?fast_forward_speed/100.0:1.0)/fps_limit-0.05);if(n>1)every=(unsigned)n;}
+    if(every!=limit_every){
+        limit_every=every;limit_count=every;
+#ifdef _WIN32
+        /* Half the pictures cannot fill the display's queue, so the sound card paces the game. */
+        vsync_mode=vsync_fits&&every==1;if(!vsync_mode)rate_ratio=1.0;
+#endif
+    }
+    show_turn=++limit_count>=every;if(show_turn)limit_count=0;
+    eh_vk_hold(!show_turn);eh_d3d_hold(!show_turn);
+}
 
 /* Files written in the background (src/writer.rs): the game's thread copies the bytes and asks for the outcome between
    frames, so a slow drive never freezes the game (and never trips the watchdog). */
@@ -1577,13 +1720,13 @@ void *eh_write_begin(void);int eh_write_add(void *job,int kind,const char *path,
 unsigned eh_write_submit(void *job);int eh_write_status(unsigned ticket);unsigned eh_write_pending(void);int eh_write_wait(unsigned ms);
 int eh_ra_progress_bytes(uint8_t **out,size_t *size);
 /* What a finished background write still has to announce. */
-enum {WRITE_STATE,WRITE_RESUME,WRITE_SCREENSHOT};
+enum {WRITE_STATE,WRITE_RESUME,WRITE_SCREENSHOT,WRITE_UNDO,WRITE_AUTO};
 static struct{unsigned ticket,slot;int what;}writes[32];static unsigned write_count;
 static void write_track(unsigned ticket,int what,unsigned slot){
     if(write_count<32){writes[write_count].ticket=ticket;writes[write_count].what=what;writes[write_count].slot=slot;write_count++;}
 }
-/* A save state (already taken from the engine), its achievement progress and its preview, as one job: the preview
-   only after the state. */
+/* A save state (already taken from the engine), its achievement progress and its preview (NULL: none), as one job: the
+   preview only after the state. */
 static void save_state_async(const void *state,size_t size,const char *path,const char *preview,int what,unsigned slot){
     void *job=eh_write_begin();
     eh_write_add(job,1,path,state,size,1);
@@ -1592,10 +1735,30 @@ static void save_state_async(const void *state,size_t size,const char *path,cons
     if(!eh_ra_progress_bytes(&progress,&progress_size))eh_write_add(job,3,NULL,NULL,0,1); /* fails the job, as before */
     else if(progress){eh_write_add(job,0,progress_path,progress,progress_size,1);free(progress);}
     else eh_write_add(job,2,progress_path,NULL,0,0); /* no progress now: an older file must not come back with this state */
-    size_t bmp_size;uint8_t *bmp=capture_bmp(&bmp_size);
+    size_t bmp_size;uint8_t *bmp=preview?capture_bmp(&bmp_size):NULL;
     /* Never show an older picture beside a newly saved state; the state stays usable without its preview. */
-    if(bmp){eh_write_add(job,0,preview,bmp,bmp_size,0);free(bmp);}else eh_write_add(job,2,preview,NULL,0,0);
+    if(!preview)(void)0;else if(bmp){eh_write_add(job,0,preview,bmp,bmp_size,0);free(bmp);}else eh_write_add(job,2,preview,NULL,0,0);
     write_track(eh_write_submit(job),what,slot);
+}
+/* Undo load state: the moment before the last load, as a state file of this session (a file, because a PS2 or 3DS state
+   is 40 to 130 MB of memory). Removed when the game closes and, after a crash, when it next starts. */
+static int undo_ready;
+static void undo_path(char *out,size_t size){snprintf(out,size,"%s" SEP "undo.state",system_dir);}
+static void undo_forget(void){
+    char path[4300],progress[4400];undo_path(path,sizeof(path));snprintf(progress,sizeof(progress),"%s.achievements",path);undo_ready=0;
+    void *job=eh_write_begin();eh_write_add(job,2,path,NULL,0,0);eh_write_add(job,2,progress,NULL,0,0);eh_write_submit(job);
+}
+/* The automatic point (docs/architecture/0020-automatic-return-point.md): the game as it was when the person left the
+   app, in a file of its own beside the ten slots and resume.state. It stays only when the game ends without the person
+   closing it, so the launcher can offer to continue there.
+   auto_changed: the game has run (or changed) since the last one. auto_ours: the file holds this session's game, so
+   closing it makes the file useless; before that it may be an earlier session's, kept through a short visit. */
+#define AUTO_KEEP_FRAMES 3600 /* about a minute of play: older, it could take back a save made inside the game since */
+static int auto_changed,auto_ours,auto_kept=1;static unsigned auto_since;static double auto_began;static size_t auto_size;
+static void auto_path(char *out,size_t size){snprintf(out,size,"%s" SEP "auto.state",system_dir);}
+static void auto_forget(void){
+    char path[4300],progress[4400];auto_path(path,sizeof(path));snprintf(progress,sizeof(progress),"%s.achievements",path);auto_ours=auto_kept=0;
+    void *job=eh_write_begin();eh_write_add(job,2,path,NULL,0,0);eh_write_add(job,2,progress,NULL,0,0);eh_write_submit(job);
 }
 static int quit_after_writes;
 static void finish_writes(void){
@@ -1604,6 +1767,9 @@ static void finish_writes(void){
         if(!outcome){i++;continue;}
         int what=writes[i].what;unsigned slot=writes[i].slot;
         memmove(&writes[i],&writes[i+1],(write_count-i-1)*sizeof(writes[0]));write_count--;
+        if(what==WRITE_UNDO){undo_ready=outcome>0;eventf("{\"event\":\"undo-load\",\"available\":%s}",undo_ready?"true":"false");continue;}
+        /* Nobody asked for this one: it is only logged, with what it cost. */
+        if(what==WRITE_AUTO){if(outcome>0)fprintf(stderr,"Return point: %zu KB kept in %.0f ms\n",auto_size/1024,now_ms()-auto_began);else{fprintf(stderr,"Return point: it could not be written\n");auto_changed=1;}continue;}
         if(what==WRITE_SCREENSHOT){if(outcome>0)eventf("{\"event\":\"screenshot\"}");else eventf("{\"event\":\"error\",\"message\":\"The screenshot could not be saved.\"}");continue;}
         if(outcome<0){eventf("{\"event\":\"error\",\"message\":\"This game could not save a state right now.\"}");continue;}
         if(outcome==2)fprintf(stderr,"State %u saved, but its preview could not be written\n",slot);
@@ -1659,7 +1825,7 @@ static void show_loading(const char *text,size_t state_size){
     held_end();
     if(!show_window||!frame_width||!frame_height||state_size<LOADING_CARD_BYTES)return;
     size_t bytes=(size_t)frame_width*frame_height*4;held_frame=malloc(bytes);if(!held_frame)return;
-    held_hash=picture_hash();held_stale=3;
+    picture_fetch();held_hash=picture_hash();held_stale=3;
     memcpy(held_frame,framebuffer,bytes);presentation_filter(held_frame,frame_width,frame_height);
     held_w=frame_width;held_h=frame_height;snprintf(held_text,sizeof(held_text),"%s",text);
 #ifdef __ANDROID__
@@ -1676,6 +1842,7 @@ static void loading_done(int restored,const char *notice){
 static int held_on_screen(void){
     if(!held_frame)return 0;
     if(now_ms()<held_until){
+        picture_fetch();
         size_t n=(size_t)frame_width*frame_height,i=0;while(i<n&&!(framebuffer[i]&0xffffffu))i++;
         if(i==n)return 1;
         if(held_stale&&held_w==frame_width&&held_h==frame_height&&picture_hash()==held_hash){held_stale--;return 1;}
@@ -1698,6 +1865,25 @@ static int load_with_card(bool (RETRO_CALLCONV *unserialize)(const void*,size_t)
     if(ok&&notice[0])system_message("%s",notice);
 #endif
     return ok;
+}
+/* Keeps the present for "Undo load state". A game that cannot save right now still loads, without an undo. */
+static int undo_keep(size_t (RETRO_CALLCONV *serialize_size)(void),bool (RETRO_CALLCONV *serialize)(void*,size_t)){
+    char path[4300];undo_path(path,sizeof(path));
+    size_t size=serialize_size();void *state=size&&size<=256u*1024*1024?malloc(size):NULL;
+    if(state&&serialize(state,size))save_state_async(state,size,path,NULL,WRITE_UNDO,0);
+    else{undo_forget();eventf("{\"event\":\"undo-load\",\"available\":false}");}
+    free(state);return 1;
+}
+/* Keeps the automatic point. The caller has the game paused, or ended by the launcher going away. */
+static void auto_keep(size_t (RETRO_CALLCONV *serialize_size)(void),bool (RETRO_CALLCONV *serialize)(void*,size_t),unsigned frames){
+    if(!controlled||!auto_changed||netplay_active||eh_ra_hardcore()||resume_state||!video_frames||fault)return;
+    char path[4300];auto_path(path,sizeof(path));auto_began=now_ms();
+    size_t size=serialize_size();void *state=size&&size<=256u*1024*1024?malloc(size):NULL;
+    if(state&&serialize(state,size)){
+        fprintf(stderr,"Return point: taken in %.0f ms\n",now_ms()-auto_began);
+        save_state_async(state,size,path,NULL,WRITE_AUTO,0);auto_size=size;auto_changed=0;auto_ours=auto_kept=1;auto_since=frames;
+    }else fprintf(stderr,"Return point: this game could not save a state right now\n");
+    free(state);
 }
 int eh_run(const char *core,const char *content,const char *save,unsigned limit,int mode,uintptr_t parent){
     run_started=now_ms();
@@ -1746,12 +1932,13 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
     milestone("engine loaded");
     if(p_retro_api_version()!=RETRO_API_VERSION){fprintf(stderr,"Unsupported Libretro API version\n");goto cleanup;}
     snprintf(core_path,sizeof(core_path),"%s",core);
-    framebuffer=calloc(2048*2048,sizeof(uint32_t));if(!framebuffer)goto cleanup;
+    framebuffer=calloc((size_t)frame_cap_w*frame_cap_h,sizeof(uint32_t));if(!framebuffer)goto cleanup;
     p_retro_set_environment(environment);p_retro_set_video_refresh(timed_video);p_retro_set_audio_sample(audio_sample);p_retro_set_audio_sample_batch(timed_audio);p_retro_set_input_poll(timed_poll);p_retro_set_input_state(timed_state);
     p_retro_init();initialized=1;
     struct retro_system_info info;memset(&info,0,sizeof(info));p_retro_get_system_info(&info);
     fprintf(stderr,"Engine: %s %s\n",info.library_name?info.library_name:"?",info.library_version?info.library_version:"?");
     eh_ra_set_core(info.library_name,info.library_version);
+    snprintf(engine_name,sizeof(engine_name),"%s",info.library_name?info.library_name:"");
     struct retro_game_info game;memset(&game,0,sizeof(game));game.path=content;
     if(mode==MODE_INSPECT){
         /* No user content: a short synthetic probe lets engines which register options during
@@ -1773,7 +1960,9 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
     describe_content(content,game.data,game.size);
     milestone("engine started");
     if(!p_retro_load_game(&game)){fprintf(stderr,"%s\n",hw_renderer_error?hw_renderer_error:"This engine could not load the game");goto cleanup;}loaded=1;
+    if(controlled)undo_forget();
     milestone("game opened");
+    fprintf(stderr,"Graphics: %s\n",!hw_active?"drawn by the engine on the CPU":hw_vk?"Vulkan":hw_d3d?"Direct3D":"OpenGL");
 #ifdef _WIN32
     /* melonDS registers its layout options in load_game, not set_environment. */
     nds_pointer_layout=strcmp(core_option("melonds_screen_layout1",""),"")!=0;
@@ -1782,6 +1971,7 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
     struct retro_system_av_info av;memset(&av,0,sizeof(av));p_retro_get_system_av_info(&av);
     /* Some cores publish conservative placeholder maxima, then set their actual layout during load_game. */
     if(geometry_reported)av.geometry=current_geometry;
+    bound_geometry(&av.geometry,FRAME_LIMIT,FRAME_LIMIT);
     current_geometry=av.geometry;atomic_store(&display_aspect,av.geometry.aspect_ratio);geometry_reported=1;
     if(!av.geometry.base_width||!av.geometry.base_height||av.geometry.max_width>FRAME_LIMIT||av.geometry.max_height>FRAME_LIMIT||!isfinite(av.timing.fps)||av.timing.fps<1||av.timing.fps>1000||!isfinite(av.timing.sample_rate)||av.timing.sample_rate<8000||av.timing.sample_rate>192000){fprintf(stderr,"Unsupported video or audio geometry\n");goto cleanup;}
     live_av=&av;
@@ -1812,12 +2002,15 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         if(fread(save_memory,1,usable,file)!=usable){goto cleanup;}
         fclose(file);file=NULL;}}
     const char *resume_slot=getenv("EMUHALL_RESUME_SLOT");
-    int continue_session=getenv("EMUHALL_RESUME_CONTINUE")&&!strcmp(getenv("EMUHALL_RESUME_CONTINUE"),"1");
+    /* "1": the session saved on closing (resume.state); "auto": the automatic point. */
+    const char *continuing=getenv("EMUHALL_RESUME_CONTINUE");int from_auto=continuing&&!strcmp(continuing,"auto");
+    int continue_session=from_auto||(continuing&&!strcmp(continuing,"1"));
     if(continue_session)resume_slot="0";
     if(resume_slot&&*resume_slot){
         char *end;unsigned long slot=strtoul(resume_slot,&end,10);char path[4300];
         if(*end||(!continue_session&&(slot<1||slot>10))||netplay_active||eh_ra_hardcore())goto cleanup;
-        if(continue_session)snprintf(path,sizeof(path),"%s" SEP "resume.state",system_dir);
+        if(from_auto){auto_path(path,sizeof(path));auto_ours=1;}
+        else if(continue_session)snprintf(path,sizeof(path),"%s" SEP "resume.state",system_dir);
         else snprintf(path,sizeof(path),"%s" SEP "state%lu.state",system_dir,slot);
         const char *legacy=getenv("EMUHALL_LEGACY_STATE_SLOT");int older=legacy&&!strcmp(legacy,resume_slot);
         size_t size=older?eh_snapshot_legacy_size(path):eh_snapshot_size(path);void *state=size?malloc(size):NULL;
@@ -1862,7 +2055,7 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         UpdateWindow(window);
         timeBeginPeriod(1);prefer_realtime_scheduling();core_rate=av.timing.sample_rate;
         DWM_TIMING_INFO timing;memset(&timing,0,sizeof(timing));timing.cbSize=sizeof(timing);
-        if(DwmGetCompositionTimingInfo(NULL,&timing)==S_OK&&timing.rateRefresh.uiDenominator){double hz=(double)timing.rateRefresh.uiNumerator/timing.rateRefresh.uiDenominator;vsync_mode=fabs(hz/av.timing.fps-1.0)<0.01;refresh_ms=1000.0/hz;}
+        if(DwmGetCompositionTimingInfo(NULL,&timing)==S_OK&&timing.rateRefresh.uiDenominator){double hz=(double)timing.rateRefresh.uiNumerator/timing.rateRefresh.uiDenominator;vsync_fits=vsync_mode=fabs(hz/av.timing.fps-1.0)<0.01;refresh_ms=1000.0/hz;}
         open_vblank(embedded?parent_window:GetDesktopWindow());
         for(int i=0;i<QUEUE_SLOTS;i++){slots[i]=calloc((size_t)frame_cap_w*frame_cap_h,4);if(!slots[i])goto cleanup;}
         InitializeCriticalSection(&frame_lock);frame_taken=CreateEventW(NULL,FALSE,FALSE,NULL);
@@ -1871,7 +2064,7 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         else if(hw_vk&&window)gpu_present=eh_vk_present_attach(window);
         /* The swap chain shows each frame as it comes; the presenter's queue (and the display-paced mode that waits on it)
            is not used, so the sound card paces the game. */
-        if(gpu_present)vsync_mode=0;
+        if(gpu_present)vsync_mode=vsync_fits=0;
         presenter=CreateThread(NULL,0,present_loop,NULL,0,NULL);if(!presenter||!frame_taken)goto cleanup;
         WAVEFORMATEX format;memset(&format,0,sizeof(format));format.wFormatTag=WAVE_FORMAT_PCM;format.nChannels=2;format.nSamplesPerSec=OUT_RATE;format.wBitsPerSample=16;format.nBlockAlign=4;format.nAvgBytesPerSec=format.nSamplesPerSec*4;
         if(waveOutOpen(&wave,WAVE_MAPPER,&format,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR){fprintf(stderr,"Cannot open audio output\n");goto cleanup;}
@@ -1888,12 +2081,26 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
     }
 #endif
 #ifndef _WIN32
-    if(show_window){if(!eh_desktop_open(av.timing.sample_rate,0))goto cleanup;eh_pad_init();display_frame=malloc((size_t)frame_cap_w*frame_cap_h*4u);if(!display_frame)goto cleanup;}
+    if(show_window){if(!eh_desktop_open(av.timing.sample_rate,0))goto cleanup;eh_pad_init();display_frame=malloc((size_t)frame_cap_w*frame_cap_h*4u);if(!display_frame)goto cleanup;
+        eh_desktop_picture(scale_mode,(int)screen_filter);
+        if(hw_active&&!hw_d3d&&!netplay_active){gpu_share=hw_vk?eh_desktop_shared_vulkan():eh_desktop_shared();fprintf(stderr,"Frames: %s\n",gpu_share?"shown by the graphics card":"read back from the graphics card");}
+    }
+    double speed_brake_ms=0;unsigned brakes=0; /* an engine that runs more than a console frame in a call: eh_speed_brake */
     double deadline=show_window?now_ms():0;pace_debug=getenv("EMUHALL_PACE_DEBUG")!=NULL;
 #endif
     temporal_supported=getenv("EMUHALL_TEMPORAL_SUPPORTED")&&!strcmp(getenv("EMUHALL_TEMPORAL_SUPPORTED"),"1")&&!hw_active&&!netplay_active;
     runahead_supported=temporal_supported&&(!getenv("EMUHALL_RUNAHEAD_SUPPORTED")||!strcmp(getenv("EMUHALL_RUNAHEAD_SUPPORTED"),"1"));
+    rewind_engine.size=p_retro_serialize_size;rewind_engine.save=p_retro_serialize;rewind_engine.load=p_retro_unserialize;
+    {
+#ifdef _WIN32
+        FARPROC begin=GetProcAddress(library,"retro_emuhall_rewind_begin"),finish=GetProcAddress(library,"retro_emuhall_rewind_finish"),load=GetProcAddress(library,"retro_emuhall_rewind_load"),need=GetProcAddress(library,"retro_emuhall_rewind_size");
+#else
+        void *begin=dlsym(library,"retro_emuhall_rewind_begin"),*finish=dlsym(library,"retro_emuhall_rewind_finish"),*load=dlsym(library,"retro_emuhall_rewind_load"),*need=dlsym(library,"retro_emuhall_rewind_size");
+#endif
+        if(begin&&finish&&load){memcpy(&rewind_engine.begin,&begin,sizeof(begin));memcpy(&rewind_engine.finish,&finish,sizeof(finish));memcpy(&rewind_engine.quick_load,&load,sizeof(load));if(need)memcpy(&rewind_engine.size,&need,sizeof(need));}
+    }
     if(controlled)eventf("{\"event\":\"started\"}");
+    int left_app=0; /* Android: the game left the screen while it was played */
     int launch_wait=getenv("EMUHALL_WAIT_FOR_LAUNCHER")&&!strcmp(getenv("EMUHALL_WAIT_FOR_LAUNCHER"),"1");
     double fps_start=0;unsigned fps_frames=0;
     {
@@ -1927,16 +2134,24 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         }
 #endif
 #ifndef _WIN32
-        if(show_window){int events=eh_desktop_poll();if(events&2)quit=1;if(events&1){if(controlled)menu_requested=1;else quit=1;}
+        if(show_window){int events=eh_desktop_poll();if(events&8)left_app=1;if(events&2)quit=1;if(events&1){if(controlled)menu_requested=1;else quit=1;}
             if((events&4)&&!paused)eventf("{\"event\":\"fullscreen-toggle\"}");}
 #endif
         if(quit)break;
         loop_phase="running a frame of the game";
+        rewind_refresh();eh_pad_fast(controlled&&!netplay_active);
+        int back=0; /* this turn goes back in time instead of running the game */
         if(!paused&&!launch_wait){
+            back=rewind_held();if(!back){rewind_end(0);rewind_empty=0;}
+            limit_turn(av.timing.fps);
+            auto_changed=1;if(controlled&&auto_kept&&frames-auto_since>AUTO_KEEP_FRAMES)auto_forget();
             double t0=now_ms();
-#ifdef _WIN32
             size_t audio_before_run=audio_frames;
-#endif
+            if(back){
+                read_inputs();rewind_back(av.timing.fps);eh_ra_idle();fps_start=0;fps_frames=0;
+                back=rewinding; /* nothing kept yet: the game plays on */
+            }
+            if(!back){
             if(netplay_active){
                 uint16_t local=0;
                 eh_pad_read(&pad);if(has_input_focus()){local=mapped_pad();for(unsigned i=0;i<16;i++)if(key_down(i))local|=1u<<i;}
@@ -1948,6 +2163,14 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
 #ifdef _WIN32
             /* Engines with automatic frame skipping (SET_AUDIO_BUFFER_STATUS_CALLBACK) read how full the sound queue is. */
             if(audio_status&&wave&&!speculating){double queued_ms=(double)ring_count*1000.0/OUT_RATE;unsigned occupancy=(unsigned)fmin(100.0,queued_ms/(AUDIO_TARGET_MS*2.0)*100.0);audio_status(true,occupancy,queued_ms<AUDIO_TARGET_MS/4.0);}
+#else
+            /* The clock paces the game here, so sound runs short exactly when the game falls behind it: on time reads as half
+               full (as a healthy queue does on Windows), two frames behind as empty, and one frame behind asks for a skip. */
+            if(audio_status&&show_window&&!speculating){
+                double late=now_ms()-deadline;if(late<0||late>250)late=0; /* a pause or a load, not a slow game: the clock starts again */
+                double behind=late*av.timing.fps/1000.0;
+                audio_status(true,behind>=2?0:(unsigned)(50.0-25.0*behind),behind>=1);
+            }
 #endif
             run_engine();frames++;paced++;eh_ra_frame();
             if(frames==1){milestone("first frame");
@@ -1967,37 +2190,54 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
 #endif
                 eh_ra_load_progress(resume_path);
             }
-            {double stamp=(double)hint_now();if(!fps_start)fps_start=stamp;fps_frames++;if(stamp-fps_start>=1000){int measured=(int)(fps_frames*1000000.0/(stamp-fps_start));atomic_store(&fps_milli,measured);eventf("{\"event\":\"metrics\",\"fps\":%.2f}",measured/1000.0);fps_start=stamp;fps_frames=0;}}
-            if(temporal_supported&&!eh_ra_temporal_safe()){temporal_supported=rewind_enabled=runahead_enabled=0;eh_history_clear();}
-            if(temporal_supported&&!eh_ra_hardcore()&&!fault){
-                size_t state_size=(runahead_enabled||(rewind_enabled&&frames%6==0))?p_retro_serialize_size():0;
+            {double stamp=(double)hint_now();if(!fps_start)fps_start=stamp;fps_frames++;if(stamp-fps_start>=1000){int measured=(int)(fps_frames*1000000.0/(stamp-fps_start));atomic_store(&fps_milli,measured/(int)limit_every);eventf("{\"event\":\"metrics\",\"fps\":%.2f}",measured/1000.0);fps_start=stamp;fps_frames=0;}}
+            rewind_record(now_ms()-t0,av.timing.fps);
+            if(temporal_supported&&!eh_ra_temporal_safe())temporal_supported=runahead_enabled=0;
+            if(temporal_supported&&runahead_enabled&&!eh_ra_hardcore()&&!fault){
+                size_t state_size=p_retro_serialize_size();
                 if(state_size&&state_size<=32u*1024*1024){
                     void *state=malloc(state_size);
                     if(state&&p_retro_serialize(state,state_size)){
-                        if(rewind_enabled&&frames%6==0)eh_history_push(state,state_size,framebuffer,frame_width,frame_height);
-                        if(runahead_enabled){
-                            for(unsigned i=0;i<16;i++)cached_keys[i]=key_down(i);
-                            speculating=1;report_frame_time();run_engine();speculating=0;
-                            if(!p_retro_unserialize(state,state_size)){free(state);fault=1;fprintf(stderr,"Runahead restore failed; previous saves preserved\n");goto cleanup;}
-                        }
-                    }else{rewind_enabled=runahead_enabled=0;eventf("{\"event\":\"runtime\",\"message\":\"This engine could not create a rewind snapshot.\"}");}
+                        for(unsigned i=0;i<16;i++)cached_keys[i]=key_down(i);
+                        speculating=1;report_frame_time();run_engine();speculating=0;
+                        if(!p_retro_unserialize(state,state_size)){free(state);fault=1;fprintf(stderr,"Runahead restore failed; previous saves preserved\n");goto cleanup;}
+                    }else{runahead_enabled=0;eventf("{\"event\":\"runtime\",\"message\":\"This engine could not run ahead.\"}");}
                     free(state);
-                }else if(runahead_enabled||(rewind_enabled&&frames%6==0)){
-                    temporal_supported=rewind_enabled=runahead_enabled=0;
-                    eventf("{\"event\":\"runtime\",\"temporalSupported\":false,\"rewind\":false,\"runahead\":false,\"message\":\"This game cannot provide snapshots within the history memory limit.\"}");
+                }else{
+                    temporal_supported=runahead_enabled=0;
+                    eventf("{\"event\":\"runtime\",\"temporalSupported\":false,\"runahead\":false,\"message\":\"This game's states are too large to run ahead.\"}");
                 }
+            }
             }
 #ifndef _WIN32
             /* Emulation time per frame (including a GPU engine's read-back), for the session summary. */
-            double run_ms=now_ms()-t0;emulate_total_ms+=run_ms;if(run_ms>emulate_worst_ms)emulate_worst_ms=run_ms;
+            double run_ms=now_ms()-t0;if(!back){emulate_total_ms+=run_ms;if(run_ms>emulate_worst_ms)emulate_worst_ms=run_ms;}
+            static double shown_before;
+            if(!back){static double ahead_ms;double wait=eh_speed_brake(&ahead_ms,(double)(audio_frames-audio_before_run)*1000.0/av.timing.sample_rate,1000.0/av.timing.fps);
+            if(wait>0)brakes++;speed_brake_ms=fast_forward?wait*100.0/fast_forward_speed:wait;}
+            if(show_window&&!back){eh_desktop_audio_frame(run_ms+shown_before,fast_forward?fast_forward_speed:100);eh_desktop_frame_rate(av.timing.fps);}
             {double p0=now_ms();
-            if(show_window&&frame_ready&&held_on_screen()){if(!show_held()){fault=1;quit=1;}frame_ready=0;}
-            if(show_window&&frame_ready){memcpy(display_frame,framebuffer,(size_t)frame_width*frame_height*4);presentation_filter(display_frame,frame_width,frame_height);if(!eh_desktop_video(display_frame,frame_width,frame_height,integer_scaling,smooth_scaling)){fault=1;quit=1;}frame_ready=0;}
-            double shown_ms=now_ms()-p0;pace_present_ms+=shown_ms;
+            int due=show_window&&show_turn,fresh=frame_ready; /* a picture the FPS limit skips waits for the next frame to replace it */
+            if(due&&frame_ready&&held_on_screen()){if(!show_held()){fault=1;quit=1;}frame_ready=0;}
+            if(due&&frame_ready&&frame_on_gpu){
+                if(eh_desktop_video_shared(&shared_frame,integer_scaling))frame_ready=0;
+                /* The window could not draw it: this frame's pixels, and reading back from here on. */
+                else{picture_fetch();gpu_share=frame_on_gpu=0;fprintf(stderr,"The window could not draw the engine's picture; frames are read back\n");}
+            }
+            if(due&&frame_ready){
+                const uint32_t *shown=framebuffer;
+                /* A copy only for effects drawn into the picture itself: screenshots and rewind keep the engine's own. */
+                if(screen_filter&&!eh_desktop_effects()){memcpy(display_frame,framebuffer,(size_t)frame_width*frame_height*4);presentation_filter(display_frame,frame_width,frame_height);shown=display_frame;}
+                if(!eh_desktop_video(shown,frame_width,frame_height,integer_scaling,smooth_scaling)){fault=1;quit=1;}
+                frame_ready=0;
+            }
+            if(due&&fresh&&!frame_ready&&!back)presented++;
+            double shown_ms=now_ms()-p0;pace_present_ms+=shown_ms;shown_before=shown_ms;
+            if(show_window&&!held_frame&&!back)eh_perf_frame(run_ms+shown_ms,1000.0/av.timing.fps/(fast_forward?fast_forward_speed/100.0:1.0));
             /* A visible freeze (over 100 ms for one frame) goes to the session log with where its time went, so a report
                can tell an engine stall (shader or pipeline builds, a slow CPU) from the picture's own path. Hitches were
                counted on Windows only; at most 200 lines a session. */
-            if(show_window&&frames>30&&!fast_forward&&run_ms+shown_ms>100.0){
+            if(show_window&&frames>30&&!fast_forward&&!back&&run_ms+shown_ms>100.0){
                 hitches++;if(run_ms+shown_ms>worst_frame_ms)worst_frame_ms=run_ms+shown_ms;
                 if(hitches<=200)fprintf(stderr,"Slow frame %u: %.0f ms (engine %.0f ms, picture %.0f ms)\n",frames,run_ms+shown_ms,run_ms,shown_ms);
             }}
@@ -2006,8 +2246,8 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
             double t1=now_ms();
             /* Engines drawing on the graphics card can still send a few ordinary frames (PCEE2 around a state load); with a
                swap chain nothing drains the queue, so they are not queued. */
-            if(presenter&&frame_ready){if(!gpu_present)queue_frame();frame_ready=0;}
-            ms_run=t1-t0;ms_present=now_ms()-t1;emulate_total_ms+=ms_run;if(ms_run>emulate_worst_ms)emulate_worst_ms=ms_run;
+            if(presenter&&frame_ready&&show_turn){if(!gpu_present)queue_frame();frame_ready=0;}
+            ms_run=t1-t0;ms_present=now_ms()-t1;if(!back){emulate_total_ms+=ms_run;if(ms_run>emulate_worst_ms)emulate_worst_ms=ms_run;}
             if(wave&&core_rate>0&&audio_frames>audio_before_run){
                 /* Audio gives guest duration even when a core advances two
                    console frames per call. Exclude the player's pacing wait. */
@@ -2019,21 +2259,23 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                every 500 frames, to check engines without a window. */
             static const char *dump_dir;static int dump_checked;static double dump_total;
             if(!dump_checked){dump_dir=getenv("EMUHALL_FRAME_DUMP");dump_checked=1;}
-            if(dump_dir){dump_total+=ms_run;if(frames%500==0){char path[4300];snprintf(path,sizeof(path),"%s" SEP "frame-%05u.bmp",dump_dir,frames);
+            if(dump_dir&&!back){dump_total+=ms_run;if(frames%500==0){char path[4300];snprintf(path,sizeof(path),"%s" SEP "frame-%05u.bmp",dump_dir,frames);
                 write_bmp(path);fprintf(stderr,"frames %u-%u: %.2f ms per frame\n",frames-499,frames,dump_total/500);dump_total=0;}}
 #endif
         }
         if(paused||launch_wait||!pad_focus())eh_pad_stop_rumble();
-        int resync=0;char command[8192];
+        int resync=rewind_resync;rewind_resync=0;char command[8192];
         while(controlled&&queue_pop(command)){
             snprintf(phase_command,sizeof(phase_command),"handling the launcher's \"%.*s\" command",(int)strcspn(command," "),command);
             loop_phase=phase_command;
             if(netplay_active&&strcmp(command,"quit")&&strcmp(command,"start")&&strcmp(command,"properties")&&strcmp(command,"controllers")&&strncmp(command,"set ",4)&&strncmp(command,"input-",6))continue;
             if(!strcmp(command,"start")){launch_wait=0;resync=1;continue;}
+            /* The launcher left the screen with its pause menu open. A game that already plays again ignores it. */
+            if(!strcmp(command,"auto-save")){if(paused&&!quit)auto_keep(p_retro_serialize_size,p_retro_serialize,frames);continue;}
             /* "core-option KEY VALUE": an engine option changed in the launcher while playing (never in netplay, above). */
             if(!strncmp(command,"core-option ",12)){
                 char key[128]={0};const char *rest=command+12;size_t n=strcspn(rest," ");
-                if(n&&n<sizeof(key)&&rest[n]==' '){memcpy(key,rest,n);set_option_override(key,rest+n+1);
+                if(n&&n<sizeof(key)&&rest[n]==' '){memcpy(key,rest,n);set_option_override(key,rest+n+1);auto_changed=1;
 #ifdef _WIN32
                     /* A layout chosen in the pause menu restarts the engine's layout sequence; touch follows it. */
                     if(!strncmp(key,"melonds_screen_layout",21)||!strcmp(key,"melonds_number_of_screen_layouts")){nds_layout_index=0;nds_pointer_layout=1;}
@@ -2062,17 +2304,30 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                     else if(!strcmp(name,"detach-bottom")){set_detached_bottom(!strcmp(value,"on"));
                         if(!strcmp(value,"on")&&!detach_bottom)eventf("{\"event\":\"detach-bottom\",\"on\":false}");}
 #endif
-                    else if(!strcmp(name,"filter")){screen_filter=!strcmp(value,"crt")?1:!strcmp(value,"lcd")?2:!strcmp(value,"crt-soft")?3:!strcmp(value,"handheld")?4:!strcmp(value,"warm")?5:0;shader_failed=0;}
+                    else if(!strcmp(name,"filter")){screen_filter=!strcmp(value,"crt")?1:!strcmp(value,"lcd")?2:!strcmp(value,"crt-soft")?3:!strcmp(value,"handheld")?4:!strcmp(value,"warm")?5:0;shader_failed=0;
+#ifndef _WIN32
+                        eh_desktop_picture(scale_mode,(int)screen_filter);
+#endif
+                    }
                     else if(!strcmp(name,"bezel"))atomic_store(&bezel_style,!strcmp(value,"console")?1:!strcmp(value,"arcade")?2:0);
-                    else if(!strcmp(name,"rewind")){rewind_enabled=temporal_supported&&eh_ra_temporal_safe()&&!netplay_active&&!eh_ra_hardcore()&&!strcmp(value,"on");if(!rewind_enabled)eh_history_clear();}
+                    else if(!strcmp(name,"rewind")){int on=!strcmp(value,"on");if(on&&!rewind_wanted)rewind_failed=rewind_bad_saves=0;rewind_wanted=on;if(rewind_refresh())continue;}
+                    else if(!strcmp(name,"fps-limit"))fps_limit=!strcmp(value,"30")?30:60;
                     else if(!strcmp(name,"runahead"))runahead_enabled=runahead_supported&&eh_ra_temporal_safe()&&!netplay_active&&!eh_ra_hardcore()&&!strcmp(value,"1");
+                    else if(!strcmp(name,"aspect"))atomic_store(&chosen_aspect,!strcmp(value,"4:3")?4.0f/3:!strcmp(value,"16:9")?16.0f/9:!strcmp(value,"pixels")?-1.0f:!strcmp(value,"stretch")?EH_ASPECT_STRETCH:0.0f);
                     else if(!strcmp(name,"scaling"))integer_scaling=!strcmp(value,"integer");
-                    else if(!strcmp(name,"smoothing"))smooth_scaling=!strcmp(value,"on");
+                    else if(!strcmp(name,"smoothing")){
+                        smooth_scaling=!strcmp(value,"on")||!strcmp(value,"clean")||!strcmp(value,"fsr"); /* where only two ways exist */
+                        scale_mode=!strcmp(value,"on")?EH_SCALE_SMOOTH:!strcmp(value,"clean")?EH_SCALE_CLEAN:!strcmp(value,"fsr")?EH_SCALE_FSR:EH_SCALE_SHARP;
+#ifndef _WIN32
+                        eh_desktop_picture(scale_mode,(int)screen_filter);
+#endif
+                    }
                     else if(!strcmp(name,"volume")){int v=atoi(value);if(v>=0&&v<=100)audio_volume=v;}
                     else if(!strcmp(name,"mute"))audio_muted=!strcmp(value,"on");
                     else if(!strcmp(name,"fast-mute"))fast_forward_mute=!strcmp(value,"on");
                     else if(!strcmp(name,"fast-speed")){unsigned speed=(unsigned)atoi(value);if(speed==150||speed==200||speed==300)fast_forward_speed=speed;}
                     else if(!strcmp(name,"latency"))max_pending=!strcmp(value,"low")?1:2;
+                    else if(!strcmp(name,"sys.rewind")){int code=atoi(value);if(code>0&&code<256)rewind_key=code;}
                     else if(!strncmp(name,"sys.",4)){int code=atoi(value);for(unsigned i=0;i<21;i++)if(!strcmp(name+4,system_names[i])&&code>0&&code<256)system_keys[i]=code;}
                     else if(!strncmp(name,"pad.",4)){int code=atoi(value);for(int i=0;i<16;i++)if(!strcmp(name+4,key_names[i])&&code>=-1&&code<16)pad_map[i]=code<0?i:code;}
                     else if(!strncmp(name,"key.",4)){int code=atoi(value);for(int i=0;i<16;i++)if(!strcmp(name+4,key_names[i])&&code>0&&code<256)key_map[i]=code;}
@@ -2104,22 +2359,16 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
             if(!strncmp(command,"input-profile ",14)){if(!eh_controller_profile(command+14))eventf("{\"event\":\"error\",\"message\":\"Invalid controller profile.\"}");else eh_pad_list();continue;}
             if(!strcmp(command,"controllers")){eh_pad_list();continue;}
             if(!strcmp(command,"properties")){emit_properties();continue;}
+            if(!strcmp(command,"rewind-hold 1")||!strcmp(command,"rewind-hold 0")){rewind_hold_command=command[12]=='1';continue;}
             if(!strcmp(command,"rewind")){
-                if(!temporal_supported||!rewind_enabled||eh_ra_hardcore()||!eh_ra_temporal_safe()||netplay_active){eventf("{\"event\":\"error\",\"message\":\"Rewind is unavailable for this session.\"}");continue;}
-                size_t size=0;for(unsigned step=0;step<10&&eh_history_size();step++)size=eh_history_back();
-                void *state=size?malloc(size):NULL;unsigned w=0,h=0;
-                int copied=state&&eh_history_copy(state,size,framebuffer,&w,&h);
-                int ok=copied&&p_retro_unserialize(state,size);free(state);
-                if(copied&&!ok){fault=1;fprintf(stderr,"Rewind restore failed; previous saves preserved\n");goto cleanup;}
-                if(!ok){eventf("{\"event\":\"error\",\"message\":\"No rewind snapshot is available yet.\"}");continue;}
-                frame_width=w;frame_height=h;resync=1;
-#ifdef _WIN32
-                if(wave){EnterCriticalSection(&audio_lock);waveOutReset(wave);ring_count=0;ring_read=0;frames_submitted=position_base=last_position=0;resample_pos=0;eh_stretch_reset();audio_tempo=1.0;LeaveCriticalSection(&audio_lock);}
-#else
+                if(!rewind_enabled){eventf("{\"event\":\"error\",\"message\":\"Rewind is unavailable for this session.\"}");continue;}
+                if(!rewind_jump(av.timing.fps)){eventf("{\"event\":\"error\",\"message\":\"There is nothing to rewind yet.\"}");continue;}
+                resync=1;
+#ifndef _WIN32
                 if(show_window)eh_desktop_pause(paused);
 #endif
                 if(paused){char path[4300];snprintf(path,sizeof(path),"%s" SEP "menu-frame.bmp",system_dir);write_bmp(path);}else frame_ready=1;
-                eventf("{\"event\":\"rewound\"}");continue;
+                eventf("{\"event\":\"rewound\",\"rewindSteps\":%zu}",eh_history_size());continue;
             }
             if(!strncmp(command,"change-disc ",12)){
                 char *end;unsigned long index=strtoul(command+12,&end,10);
@@ -2137,6 +2386,7 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                 else eventf("{\"event\":\"error\",\"message\":\"Choose an achievement to track.\"}");
                 continue;
             }
+            rewind_end(1); /* saving, loading or closing acts on the moment on screen */
             unsigned slot=1;char *arg=strchr(command,' ');if(arg)*arg++=0;
             if(arg&&(!strcmp(command,"save-state")||!strcmp(command,"load-state"))){
                 char *end;unsigned long parsed=strtoul(arg,&end,10);
@@ -2166,8 +2416,13 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                 }
                 eventf("{\"event\":\"resumed\"}");
             }
-            else if(!strcmp(command,"reset")){p_retro_reset();eh_ra_reset();eh_history_clear();eventf("{\"event\":\"reset\"}");}
-            else if(!strcmp(command,"fast-forward")){fast_forward=!fast_forward;resync=1;system_message(fast_forward?"Fast forward · %u%%":"Normal speed",fast_forward_speed);eventf("{\"event\":\"fast-forward\",\"on\":%s}",fast_forward?"true":"false");}
+            else if(!strcmp(command,"reset")){p_retro_reset();auto_changed=1;eh_ra_reset();rewind_forget();eventf("{\"event\":\"reset\"}");}
+            else if(!strcmp(command,"fast-forward")||!strncmp(command,"fast-forward-hold ",18)){
+                /* Held: on until let go, unless it was on already. The key or the menu in between has the last word. */
+                static int by_hold;int hold=command[12]?atoi(command+18):-1;
+                if(hold>=0&&(hold?fast_forward:!by_hold))continue;
+                by_hold=hold==1;
+                fast_forward=!fast_forward;resync=1;system_message(fast_forward?"Fast forward · %u%%":"Normal speed",fast_forward_speed);eventf("{\"event\":\"fast-forward\",\"on\":%s}",fast_forward?"true":"false");}
             else if(!strcmp(command,"save-state")||!strcmp(command,"save-close")){
                 int closing=!strcmp(command,"save-close");
                 if(closing&&eh_ra_hardcore()){eventf("{\"event\":\"error\",\"message\":\"Save states are unavailable in Hardcore mode.\"}");continue;}
@@ -2181,20 +2436,25 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                 else eventf("{\"event\":\"error\",\"message\":\"This game could not save a state right now.\"}");
                 free(state);
             }
-            else if(!strcmp(command,"load-state")&&eh_ra_hardcore())eventf("{\"event\":\"error\",\"message\":\"Loading states is turned off in RetroAchievements hardcore mode.\"}");
-            else if(!strcmp(command,"load-state")){
+            else if((!strcmp(command,"load-state")||!strcmp(command,"undo-load"))&&eh_ra_hardcore())eventf("{\"event\":\"error\",\"message\":\"Loading states is turned off in RetroAchievements hardcore mode.\"}");
+            else if(!strcmp(command,"load-state")||!strcmp(command,"undo-load")){
+                int undoing=!strcmp(command,"undo-load");if(undoing)undo_path(path,sizeof(path));
                 /* A state still being written is the one asked for: wait for it (the game is paused meanwhile). */
                 while(write_count&&!eh_write_wait(100))heartbeat++;
                 finish_writes();
                 size_t size=eh_snapshot_size(path);void *state=size?malloc(size):NULL;
                 char loading[32],loaded_slot[32];snprintf(loading,sizeof(loading),"Loading slot %u",slot);snprintf(loaded_slot,sizeof(loaded_slot),"Loaded slot %u",slot);
+                if(undoing){snprintf(loading,sizeof(loading),"Going back");snprintf(loaded_slot,sizeof(loaded_slot),"Load undone");}
+                if(undoing&&!undo_ready){free(state);eventf("{\"event\":\"error\",\"message\":\"There is no loaded state to undo.\"}");continue;}
                 if(!size){FILE *check=open_file(path,"rb");if(check){fclose(check);eventf("{\"event\":\"error\",\"message\":\"This state was saved with a different emulator version or game file.\"}");}else eventf("{\"event\":\"error\",\"message\":\"Slot %u is empty.\"}",slot);}
                 else if(!variable_states&&size!=p_retro_serialize_size())eventf("{\"event\":\"error\",\"message\":\"%s\"}",eh_snapshot_settings_differ(path)?SETTINGS_STATE_MESSAGE:"This engine cannot restore that state size.");
-                else if(state&&eh_snapshot_load(path,state,size)==size&&load_with_card(p_retro_unserialize,state,size,loading,loaded_slot)){
+                else if(state&&eh_snapshot_load(path,state,size)==size&&(undoing||undo_keep(p_retro_serialize_size,p_retro_serialize))&&load_with_card(p_retro_unserialize,state,size,loading,loaded_slot)){
 #ifdef _WIN32
                     audio_reprime();
 #endif
-                    eh_ra_load_progress(path);eh_history_clear();eventf("{\"event\":\"state-loaded\",\"slot\":%u}",slot);}
+                    eh_ra_load_progress(path);rewind_forget();auto_changed=1;
+                    if(undoing){undo_forget();eventf("{\"event\":\"undo-load\",\"available\":false}");eventf("{\"event\":\"load-undone\"}");}
+                    else eventf("{\"event\":\"state-loaded\",\"slot\":%u}",slot);}
                 else eventf("{\"event\":\"error\",\"message\":\"%s\"}",eh_snapshot_settings_differ(path)?SETTINGS_STATE_MESSAGE:"This state could not be verified or restored.");
                 free(state);
             }
@@ -2208,7 +2468,7 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         }
         if(netplay_active&&menu_requested){quit=1;menu_requested=0;}
         if(menu_requested&&!quit){
-            menu_requested=0;
+            menu_requested=0;rewind_end(1);rewind_hold_command=0;
             if(!paused){
                 /* Freeze on this frame; the launcher draws its menu over a copy of it. */
                 paused=1;char path[4300];snprintf(path,sizeof(path),"%s" SEP "menu-frame.bmp",system_dir);write_bmp(path);
@@ -2228,6 +2488,8 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
                 eventf("{\"event\":\"menu\"}");
             }
         }
+        /* After the pause, so the menu does not wait for a large state. */
+        if(left_app){left_app=0;if(paused&&!quit)auto_keep(p_retro_serialize_size,p_retro_serialize,frames);}
 #ifdef __ANDROID__
         /* Off screen the surface is gone: never run or present frames there (the pause above normally covers it). */
         if(show_window&&eh_desktop_background()&&!paused){repeat_reset=1;nap(10);continue;}
@@ -2236,22 +2498,28 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         loop_phase="pacing the next frame";
 #ifdef _WIN32
         if(resync){paced=0;QueryPerformanceCounter(&start);}
-        if(show_window&&fast_forward){
+        if(show_window&&(fast_forward||rewinding)){
             static double deadline;double now=now_ms();
             if(resync||deadline<now-250)deadline=now;
-            deadline+=100000.0/(av.timing.fps*fast_forward_speed);
+            deadline+=100000.0/(av.timing.fps*(rewinding?100:fast_forward_speed));
             double ahead=deadline-now;if(ahead>=1)Sleep((DWORD)ahead);
         }
-        if(show_window&&!fast_forward&&wave)pace_frame();
-        if(resync||fast_forward)repeat_reset=1;
-        if(!(show_window&&wave)&&show_window&&!fast_forward){LARGE_INTEGER now;QueryPerformanceCounter(&now);double ahead=paced/av.timing.fps-(double)(now.QuadPart-start.QuadPart)/frequency.QuadPart;
+        if(show_window&&!fast_forward&&!rewinding&&wave)pace_frame();
+        if(resync||fast_forward||rewinding)repeat_reset=1;
+        if(!(show_window&&wave)&&show_window&&!fast_forward&&!rewinding){LARGE_INTEGER now;QueryPerformanceCounter(&now);double ahead=paced/av.timing.fps-(double)(now.QuadPart-start.QuadPart)/frequency.QuadPart;
             if(ahead>0.001)Sleep((DWORD)(ahead*1000));else if(ahead<-0.25){paced=0;start=now;} /* Fell far behind: don't sprint to catch up. */}
 #else
         (void)paced; /* the Windows timer pacing counts frames; this pacing keeps a deadline */
-        if(show_window){double now=now_ms();if(resync||deadline<now-250){deadline=now;pace_resets++;}deadline+=1000.0/av.timing.fps/(fast_forward?fast_forward_speed/100.0:1.0);if(deadline<now)pace_late++;sleep_until_ms(deadline);pace_sleep_ms+=now_ms()-now;pace_frames++;
-            if(pace_debug&&now-pace_since>=1000){fprintf(stderr,"pace: %u frames, present %.2f ms, sleep %.2f ms, late %u, resets %u\n",pace_frames,pace_present_ms/pace_frames,pace_sleep_ms/pace_frames,pace_late,pace_resets);pace_since=now;pace_frames=pace_late=pace_resets=0;pace_present_ms=pace_sleep_ms=0;}}
+        if(show_window){double now=now_ms();if(resync||deadline<now-250){deadline=now;pace_resets++;}deadline+=1000.0/av.timing.fps/(fast_forward&&!rewinding?fast_forward_speed/100.0:1.0);deadline+=speed_brake_ms;speed_brake_ms=0;if(deadline<now)pace_late++;sleep_until_ms(deadline);double ended=now_ms();pace_sleep_ms+=ended-now;pace_frames++;
+            /* held: pictures that stayed for half a frame more than they should, which is a stutter */
+            if(pace_ended&&!fast_forward){double gap=ended-pace_ended;if(gap>pace_longest)pace_longest=gap;if(gap>1500.0/av.timing.fps)pace_held++;}pace_ended=ended;
+            if(pace_debug&&now-pace_since>=1000){fprintf(stderr,"pace: %u frames, present %.2f ms, sleep %.2f ms, late %u, resets %u, braked %u, held %u, longest %.1f ms\n",pace_frames,pace_present_ms/pace_frames,pace_sleep_ms/pace_frames,pace_late,pace_resets,brakes,pace_held,pace_longest);brakes=0;pace_held=0;pace_longest=0;pace_since=now;pace_frames=pace_late=pace_resets=0;pace_present_ms=pace_sleep_ms=0;}}
 #endif
     }
+#ifdef __ANDROID__
+    /* Android ended the launcher and the game must close with it: this moment is what the launcher offers next. */
+    if(loaded&&launcher_gone&&!paused&&!launch_wait)auto_keep(p_retro_serialize_size,p_retro_serialize,frames);
+#endif
     /* A game told to close while it writes its battery save (Pokémon writes for a second or two) kept a half-written
        save: the launcher's process was ended by Android mid-save and the player closed with it (owner's report,
        2026-12-17). Before keeping the save, the game runs on, unseen, silent and without input, until its save memory
@@ -2275,8 +2543,11 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
     }
     bool diagnostic_marker=false;const uint8_t *ram=p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);size_t ram_size=p_retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
     if(ram&&ram_size>=4&&ram_size<=16*1024*1024)for(size_t i=0;i<=ram_size-4;i++)if(!memcmp(ram+i,"EHUM",4)){diagnostic_marker=true;break;}
-    printf("{\"frames\":%u,\"video_frames\":%u,\"audio_frames\":%zu,\"input_polls\":%u,\"frame_hash\":%u,\"save_bytes\":%zu,\"diagnostic_marker\":%s,\"pacing\":\"%s\",\"hitches\":%u,\"worst_frame_ms\":%.1f,\"audio_underruns\":%u,\"audio_gaps\":%u,\"emulate_ms_avg\":%.2f,\"emulate_ms_worst\":%.1f,\"audio_api_ms_avg\":%.2f,\"cb_video_ms\":%.2f,\"cb_audio_ms\":%.2f,\"cb_input_ms\":%.2f}\n",
-        frames,video_frames,audio_frames,polls,frame_hash,save_size,diagnostic_marker?"true":"false",
+#ifndef _WIN32
+    underruns=eh_desktop_audio_dry();
+#endif
+    printf("{\"frames\":%u,\"video_frames\":%u,\"presented\":%u,\"audio_frames\":%zu,\"input_polls\":%u,\"frame_hash\":%u,\"save_bytes\":%zu,\"diagnostic_marker\":%s,\"pacing\":\"%s\",\"hitches\":%u,\"worst_frame_ms\":%.1f,\"audio_underruns\":%u,\"audio_gaps\":%u,\"emulate_ms_avg\":%.2f,\"emulate_ms_worst\":%.1f,\"audio_api_ms_avg\":%.2f,\"cb_video_ms\":%.2f,\"cb_audio_ms\":%.2f,\"cb_input_ms\":%.2f}\n",
+        frames,video_frames,presented,audio_frames,polls,frame_hash,save_size,diagnostic_marker?"true":"false",
 #ifdef _WIN32
         !show_window?"none":!wave?"timer":vsync_mode?"vsync":"audio",
 #else
@@ -2285,6 +2556,11 @@ int eh_run(const char *core,const char *content,const char *save,unsigned limit,
         hitches,worst_frame_ms,underruns,audio_gaps,frames?emulate_total_ms/frames:0.0,emulate_worst_ms,frames?audio_api_total_ms/frames:0.0,frames?cb_video_ms/frames:0.0,frames?cb_audio_ms/frames:0.0,frames?cb_input_ms/frames:0.0);fflush(stdout);result=0;
 cleanup:
     quit_asked=1; /* the watchdog bounds the teardown too */
+    if(loaded&&controlled)undo_forget();
+    /* Closed by the person: there is nothing to return to. A crash, a launcher that went away or a screen Android took
+       away (SDL's quit event) keeps the point. */
+    if(loaded&&controlled&&auto_ours&&!result&&(person_quit||quit_after_writes))auto_forget();
+    eh_perf_end();rewind_summary();
     /* Save states and screenshots still being written finish first (the watchdog allows them a minute). */
     writing_files=1;eh_write_wait(WRITE_GRACE_MS);writing_files=0;
     free(resume_state);resume_state=NULL;
@@ -2303,6 +2579,8 @@ cleanup:
     if(bottom_window&&IsWindow(bottom_window))DestroyWindow(bottom_window);
     bottom_window=NULL;
     if(window&&IsWindow(window))DestroyWindow(window);
+    /* No window is left to paint; the lock covers a presenter that outlived its second. */
+    EnterCriticalSection(&paint_lock);eh_d3d_scale_close();LeaveCriticalSection(&paint_lock);
     eh_pad_shutdown();
 #else
     eh_pad_shutdown();
@@ -2311,8 +2589,15 @@ cleanup:
     eh_ra_shutdown();
     /* The engine's teardown waits on its graphics device; a lost one would hold the process forever. */
     if(eh_vk_lost())watchdog_end(1,"Vulkan: the engine was not shut down because the graphics device was lost");
-    if(hw_active&&hw.context_destroy&&loaded)hw.context_destroy();
-    if(loaded)p_retro_unload_game();
+    /* PPSSPP 2 loads games in the background, and unloading waits for that to end. With OpenGL its context_destroy has
+       already freed what the end of the load draws with, so closing a game that was still loading crashed. It is unloaded
+       first, with the context still there, and frees everything itself (its context object is gone afterwards). */
+    int unload_first=hw_active&&!hw_vk&&!hw_d3d&&!strcmp(engine_name,"PPSSPP");
+    if(loaded&&unload_first)p_retro_unload_game();
+    else{
+        if(hw_active&&hw.context_destroy&&loaded)hw.context_destroy();
+        if(loaded)p_retro_unload_game();
+    }
     if(initialized)p_retro_deinit();
     eh_gl_destroy();
     eh_d3d_destroy();

@@ -159,7 +159,7 @@ static DWORD WINAPI badge_thread(LPVOID param){
     if(MultiByteToWideChar(CP_UTF8,0,job->url,-1,url,1200)&&WinHttpCrackUrl(url,0,0,&parts)&&parts.nScheme==INTERNET_SCHEME_HTTPS&&parts.nPort==443){
         host[parts.dwHostNameLength]=0;path[parts.dwUrlPathLength]=0;
         if(_wcsicmp(host,L"media.retroachievements.org")&&_wcsicmp(host,L"retroachievements.org"))goto done;
-        session=WinHttpOpen(L"EmuHall/2.0.2",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+        session=WinHttpOpen(L"EmuHall/2.1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
         if(session){WinHttpSetTimeouts(session,3000,3000,3000,3000);connection=WinHttpConnect(session,host,443,0);}
         if(connection)request=WinHttpOpenRequest(connection,L"GET",path,NULL,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE);
         if(request){
@@ -657,7 +657,7 @@ int eh_ra_start(const char *args,const char *path,const void *data,size_t size,v
     char clause[64]="";rc_client_get_user_agent_clause(client,clause,sizeof(clause));
     char os[48];os_clause(os,sizeof(os));
     /* RetroAchievements' format: EmulatorName/version (OS version) core/version, then the rcheevos clause. */
-    snprintf(user_agent,sizeof(user_agent),"EmuHall/2.0.2 (%s) %s %s",os,core_clause[0]?core_clause:"unknown/0",clause);
+    snprintf(user_agent,sizeof(user_agent),"EmuHall/2.1.0 (%s) %s %s",os,core_clause[0]?core_clause:"unknown/0",clause);
     rc_client_set_event_handler(client,on_event);
     rc_client_set_allow_background_memory_reads(client,0); /* Memory is read only between frames, on this thread. */
     rc_client_set_hardcore_enabled(client,hardcore);
@@ -799,6 +799,17 @@ void eh_ra_shutdown(void){
     game_loaded=0;regions_dirty=1;tracked_id=0;tracked_json[0]=0;read_failures=reported_read_failures=0;pending_progress_path[0]=0;
     tracking_dirty=1;tracking_reported_ms=0;awaiting_memory=0;memory_wait_frames=0;
     memset(memory_pointers,0,sizeof(memory_pointers));memset(memory_sizes,0,sizeof(memory_sizes));
+}
+
+/* Rewind keeps the progress of each moment beside its state. 0 bytes: no game signed in, or nothing to keep. */
+size_t eh_ra_rewind_size(void){return client&&game_loaded?rc_client_progress_size(client):0;}
+int eh_ra_rewind_write(void *out,size_t size){return client&&game_loaded&&rc_client_serialize_progress_sized(client,out,size)==RC_OK;}
+void eh_ra_rewind_restore(const void *data,size_t size){
+    if(!client||!game_loaded)return;
+    refresh_memory();
+    /* Without the progress of that moment the count starts again: it must never stay ahead of the game. */
+    if(!data||!size||rc_client_deserialize_progress_sized(client,data,size)!=RC_OK)rc_client_deserialize_progress_sized(client,NULL,0);
+    eh_ra_list();
 }
 
 /* Temporal replay must not leave achievement progress ahead of the restored game. */

@@ -1,9 +1,9 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use ring::digest::{Context as Hash, SHA256};
 use std::{
     fs,
-    io::{Read, Seek, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -59,7 +59,7 @@ impl Identity {
         if self.game != running.game {
             "This state belongs to a different version of the game"
         } else if self.core != running.core {
-            "This state was saved with a different emulator version. Choose that version in Game engines to load it"
+            "This state was saved with a different emulator version. Choose that version in Settings › Consoles to load it"
         } else {
             "This state was saved on a different kind of computer"
         }
@@ -101,13 +101,25 @@ pub struct Header {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packed: Option<usize>,
 }
+/// SHA-256 with the processor's own instructions where it has them (`ring`; the `sha2` crate runs plain code on ARM):
+/// a PS2 or 3DS state is 40 to 130 MB, and loading one waits for this. Same digests as before.
 pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    let mut sha = Hash::new(&SHA256);
+    sha.update(bytes);
+    hex(sha)
+}
+fn hex(sha: Hash) -> String {
+    sha.finish()
+        .as_ref()
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 15])
+        .map(|digit| char::from_digit(digit.into(), 16).unwrap_or('0'))
+        .collect()
 }
 pub fn file_digest(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
-    let mut sha = Sha256::new();
-    let mut chunk = [0; 65536];
+    let mut sha = Hash::new(&SHA256);
+    let mut chunk = vec![0; 256 * 1024];
     loop {
         let n = file.read(&mut chunk)?;
         if n == 0 {
@@ -115,7 +127,7 @@ pub fn file_digest(path: &Path) -> Result<String> {
         }
         sha.update(&chunk[..n]);
     }
-    Ok(format!("{:x}", sha.finalize()))
+    Ok(hex(sha))
 }
 fn read_header(file: &mut fs::File) -> Result<Header> {
     let mut prefix = [0u8; 12];
@@ -351,7 +363,8 @@ fn remove_state_backup(path: &Path) {
 }
 /// Rewrites an uncompressed verified state (EHSAVE01) in the compressed format and removes its `.bak` copy.
 /// Returns the bytes freed. States that do not verify, legacy raw states and packed states are left untouched
-/// (apart from a stale `.bak` beside a packed one).
+/// (apart from a stale `.bak` beside a packed one), and so are states that would not shrink: some engines (3DS) pack
+/// their states themselves, and rewriting those at every start wrote them all again for nothing.
 pub fn compact(path: &Path) -> Result<u64> {
     let before = fs::metadata(path)?.len()
         + path
@@ -363,6 +376,13 @@ pub fn compact(path: &Path) -> Result<u64> {
     let mut file = fs::File::open(path)?;
     let header = read_header(&mut file)?;
     if header.packed.is_none() {
+        let backup = path.with_file_name(format!(
+            "{}.bak",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if !backup.exists() && !shrinks(&mut file, header.size)? {
+            return Ok(0);
+        }
         let mut bytes = vec![0; header.size];
         read_payload(&mut file, &header, &mut bytes)?;
         if digest(&bytes) != header.digest {
@@ -375,6 +395,25 @@ pub fn compact(path: &Path) -> Result<u64> {
         remove_state_backup(path);
     }
     Ok(before.saturating_sub(fs::metadata(path)?.len()))
+}
+/// Whether compressing the payload that starts here is worth it, judged by three pieces of it. Leaves the file where
+/// it was.
+fn shrinks(file: &mut fs::File, size: usize) -> Result<bool> {
+    const PIECE: usize = 128 * 1024;
+    let start = file.stream_position()?;
+    let mut sample = Vec::with_capacity(3 * PIECE);
+    if size <= 3 * PIECE {
+        file.take(size as u64).read_to_end(&mut sample)?;
+    } else {
+        for offset in [0, (size - PIECE) / 2, size - PIECE] {
+            file.seek(SeekFrom::Start(start + offset as u64))?;
+            file.take(PIECE as u64).read_to_end(&mut sample)?;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    deflate.write_all(&sample)?;
+    Ok(deflate.finish()?.len() < sample.len() / 20 * 19)
 }
 /// Compacts every `*.state` under `root` (see [`compact`]). Returns the bytes freed.
 pub fn compact_all(root: &Path) -> u64 {
@@ -405,6 +444,44 @@ mod tests {
     use super::*;
     fn identity() -> Identity {
         Identity::local("a".repeat(64), "b".repeat(64), "c".repeat(64))
+    }
+    #[test]
+    fn digests_are_the_ones_earlier_builds_recorded() {
+        use sha2::Digest;
+        for size in [0usize, 1, 55, 56, 64, 65, 300_000] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            let before = format!("{:x}", sha2::Sha256::digest(&bytes));
+            assert_eq!(digest(&bytes), before);
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), &bytes).unwrap();
+            assert_eq!(file_digest(file.path()).unwrap(), before);
+        }
+    }
+    #[test]
+    fn states_that_cannot_shrink_are_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state1.state");
+        // Original noise: what an engine that packs its own states hands over.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let noise: Vec<u8> = (0..900_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        save(&path, &identity(), &noise).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(compact(&path).unwrap(), 0);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
+        assert_eq!(load(&path, &identity()).unwrap(), noise);
     }
     #[test]
     fn same_source_engine_builds_restore_each_other_states_for_the_same_game_and_platform() {

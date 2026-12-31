@@ -177,7 +177,7 @@ fn mismatch(local: &str, remote: &str) -> &'static str {
     } else if differs(1) {
         "You have different copies of this game. Both players need the same game file"
     } else if differs(2) {
-        "You chose different emulators for this game. Pick the same one in Game engines"
+        "You chose different emulators for this game. Pick the same one in Settings › Consoles"
     } else if differs(3) {
         "Your emulators are different versions. Both players need the same EmuHall version"
     } else {

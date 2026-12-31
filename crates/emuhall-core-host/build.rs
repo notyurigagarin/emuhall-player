@@ -32,6 +32,7 @@ fn main() {
         .file("native/timestretch.c")
         .file("native/vkhost.c")
         .file("native/shaders.c")
+        .file("native/present.c")
         .include(include)
         .include(format!("{sdl3}/include"))
         .include("../../third-party/vulkan-headers/include")
@@ -40,6 +41,11 @@ fn main() {
         .define("RC_CLIENT_SUPPORTS_HASH", None)
         .define("RC_HASH_NO_ENCRYPTED", None)
         .flag_if_supported("-std=c11");
+    // GCC for Windows writes zeroed arrays into the program file when each variable has a section of its own
+    // (.data$name instead of .bss): 11 MB of zeros in the player.
+    if env::var("TARGET").unwrap().ends_with("windows-gnu") {
+        build.flag("-fno-data-sections");
+    }
     let compiler = build.get_compiler();
     build.compile("emuhall_host");
     // The official RetroAchievements client, vendored unchanged (third-party/rcheevos/EMUHALL-PROVENANCE.md).
@@ -75,8 +81,14 @@ fn main() {
     println!("cargo:rerun-if-changed=native/timestretch.h");
     println!("cargo:rerun-if-changed=native/audio_pacing.h");
     println!("cargo:rerun-if-changed=native/picture_layout.h");
+    println!("cargo:rerun-if-changed=native/perf_hint.h");
+    println!("cargo:rerun-if-changed=native/rewind.h");
+    println!("cargo:rerun-if-changed=native/engine_log.h");
     println!("cargo:rerun-if-changed=native/vkhost.c");
     println!("cargo:rerun-if-changed=native/vkhost.h");
+    println!("cargo:rerun-if-changed=native/upscale_spv.h");
+    println!("cargo:rerun-if-changed=native/present.c");
+    println!("cargo:rerun-if-changed=native/present.h");
     println!("cargo:rerun-if-changed=native/shaders.c");
     println!("cargo:rerun-if-changed=native/shaders.h");
     println!("cargo:rerun-if-changed={rcheevos}/emuhall-generated/sources.txt");
@@ -177,6 +189,7 @@ END
         ("variable_states", "EH_VARIABLE_STATES"),
         ("late_cheats", "EH_LATE_CHEATS"),
         ("dualshock", "EH_DUALSHOCK"),
+        ("chatty", "EH_CHATTY"),
     ] {
         let dest = out.join(format!(
             "{name}.{}",

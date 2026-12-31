@@ -30,6 +30,9 @@ static unsigned console_for(const char *system){
     if(!strcmp(system,"psp"))return RC_CONSOLE_PSP;
     if(!strcmp(system,"gamecube"))return RC_CONSOLE_GAMECUBE;
     if(!strcmp(system,"wii"))return RC_CONSOLE_WII;
+    /* Neo Geo cartridges are arcade sets to RetroAchievements (hashed by MAME set name), which .neo files do not carry. */
+    if(!strcmp(system,"neogeocd"))return RC_CONSOLE_NEO_GEO_CD;
+    if(!strcmp(system,"dreamcast"))return RC_CONSOLE_DREAMCAST;
     return 0;
 }
 #endif

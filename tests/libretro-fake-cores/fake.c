@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 static retro_environment_t env;
 static retro_video_refresh_t video;
 static retro_audio_sample_batch_t audio;
@@ -217,6 +218,13 @@ if(frame==10){
 }
 if(frame==59)fprintf(stderr,"Synthetic core: API probe passed (%u frame times, last %lld us, picture changed %u)\n",frame_time_calls,(long long)last_usec,av_changed);
 #endif
+/* Like mGBA and Azahar: the same line every frame with other numbers, and one that matters among them. */
+#ifdef EH_CHATTY
+struct retro_log_callback chat;if(!env(RETRO_ENVIRONMENT_GET_LOG_INTERFACE,&chat))abort();
+chat.log(RETRO_LOG_INFO,"Synthetic DMA %u from 0x%08X\n",frame,0x02000000u+frame*64);
+chat.log(RETRO_LOG_WARN,"Synthetic warning %u\n",frame);
+if(frame==50)chat.log(RETRO_LOG_ERROR,"Synthetic disc read failed\n");
+#endif
 int av=0;env(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE,&av);
 if(av&2)audio(sound,800);
 #ifdef EH_GL
@@ -237,11 +245,14 @@ if(av&1)video(pixels,160,144,160*4);
 #endif
 frame++;
 #ifdef EH_TEMPORAL
+/* Every option change the engine is told about, one line each. */
+{bool changed=false;const char *seen=getenv("EH_OPTION_LOG");struct retro_variable now={"fixture_mode",NULL};
+if(seen&&env(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE,&changed)&&changed&&env(RETRO_ENVIRONMENT_GET_VARIABLE,&now)&&now.value){FILE *f=fopen(seen,"a");if(f){fprintf(f,"%s\n",now.value);fclose(f);}}}
 memcpy(sram+4,&frame,sizeof(frame));
 #endif
 }
 RETRO_API void retro_reset(void){frame=0;}
-/* EH_DUALSHOCK: like PCSX ReARMed, a plain pad is listed first and the analog DualShock after it. */
+/* EH_DUALSHOCK: like the PS1 engines, a plain pad is listed first and the analog DualShock after it. */
 RETRO_API void retro_set_controller_port_device(unsigned port,unsigned device){if(!port){sram[3]=(uint8_t)(device>>8);sram[5]=(uint8_t)device;}}
 RETRO_API size_t retro_serialize_size(void){
 #ifdef EH_TEMPORAL
@@ -254,6 +265,8 @@ return sizeof(frame);
 }
 RETRO_API bool retro_serialize(void *data,size_t size){
 #ifdef EH_TEMPORAL
+/* A heavy state, as large consoles have. */
+{const char *slow=getenv("EH_SLOW_STATE_MS");if(slow){clock_t until=clock()+(clock_t)atoi(slow)*(CLOCKS_PER_SEC/1000);while(clock()<until){}}}
 if(size!=sizeof(frame)+sizeof(sram))return false;memcpy(data,&frame,sizeof(frame));memcpy((char*)data+sizeof(frame),sram,sizeof(sram));return true;
 #elif defined(EH_VARIABLE_STATES)
 if(size!=4&&size!=8)return false;memset(data,0,size);memcpy(data,&frame,sizeof(frame));return true;

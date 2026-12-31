@@ -6,6 +6,8 @@
 #include "desktop.h"
 #include "achievements.h"
 #include "audio_pacing.h"
+#include "timestretch.h"
+#include "picture_layout.h"
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
@@ -61,6 +63,7 @@ static void close_library(void *lib){dlclose(lib);}
  X(SDL_AudioStream*,SDL_OpenAudioDeviceStream,(SDL_AudioDeviceID,const SDL_AudioSpec*,SDL_AudioStreamCallback,void*)) \
  X(bool,SDL_ResumeAudioStreamDevice,(SDL_AudioStream*)) X(bool,SDL_PauseAudioStreamDevice,(SDL_AudioStream*)) \
  X(bool,SDL_SetAudioStreamFrequencyRatio,(SDL_AudioStream*,float)) X(bool,SDL_ClearAudioStream,(SDL_AudioStream*)) X(void,SDL_DestroyAudioStream,(SDL_AudioStream*)) \
+ X(SDL_AudioDeviceID,SDL_GetAudioStreamDevice,(SDL_AudioStream*)) X(bool,SDL_GetAudioDeviceFormat,(SDL_AudioDeviceID,SDL_AudioSpec*,int*)) \
  X(int,SDL_GetAudioStreamQueued,(SDL_AudioStream*)) X(bool,SDL_PutAudioStreamData,(SDL_AudioStream*,const void*,int)) \
  X(bool,SDL_SetAudioStreamFormat,(SDL_AudioStream*,const SDL_AudioSpec*,const SDL_AudioSpec*)) \
  X(bool,SDL_GL_SetAttribute,(SDL_GLAttr,int)) X(SDL_GLContext,SDL_GL_CreateContext,(SDL_Window*)) \
@@ -72,7 +75,7 @@ static void close_library(void *lib){dlclose(lib);}
  X(bool,SDL_SetTextureBlendMode,(SDL_Texture*,SDL_BlendMode)) X(bool,SDL_SetTextureColorMod,(SDL_Texture*,Uint8,Uint8,Uint8)) \
  X(SDL_PropertiesID,SDL_GetWindowProperties,(SDL_Window*)) X(void*,SDL_GetPointerProperty,(SDL_PropertiesID,const char*,void*)) \
  X(Sint64,SDL_GetNumberProperty,(SDL_PropertiesID,const char*,Sint64)) X(SDL_PropertiesID,SDL_GetTextureProperties,(SDL_Texture*)) \
- X(bool,SDL_SetRenderTarget,(SDL_Renderer*,SDL_Texture*)) X(bool,SDL_FlushRenderer,(SDL_Renderer*)) X(bool,SDL_GetTextureSize,(SDL_Texture*,float*,float*))
+ X(bool,SDL_SetRenderTarget,(SDL_Renderer*,SDL_Texture*)) X(bool,SDL_FlushRenderer,(SDL_Renderer*)) X(const char*,SDL_GetRendererName,(SDL_Renderer*)) X(bool,SDL_GetTextureSize,(SDL_Texture*,float*,float*))
 #define DECLARE(ret,name,args) static ret (SDLCALL *p_##name)args;
 FUNCTIONS(DECLARE)
 static void *library;static int video_ready,audio_ready,fullscreen;
@@ -80,6 +83,22 @@ static SDL_Window *window,*gl_window;static SDL_GLContext gl_context;
 static SDL_Renderer *renderer;static SDL_Texture *texture;static SDL_AudioStream *audio;
 #include "gamepad.h"
 static void touch_event(const SDL_Event *e);
+/* Frames a hardware engine drew can be shown by the window's renderer without a trip through the CPU when the two OpenGL
+   contexts see the same textures: on Linux the renderer's context is created sharing the engine's; on Android, where
+   SDL cannot share with a context it did not make, the textures travel as EGL images (video_shared below). */
+static int sharing;
+static SDL_Renderer *make_renderer(SDL_Window *target,const char *name){
+#if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
+    if(gl_context&&!getenv("EMUHALL_READ_FRAMES")&&(!name||!strcmp(name,"opengl"))){
+        p_SDL_GL_MakeCurrent(gl_window,gl_context);p_SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT,1);
+        SDL_Renderer *shared=p_SDL_CreateRenderer(target,"opengl");
+        p_SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT,0);
+        if(shared){sharing=1;return shared;}
+        fprintf(stderr,"The window cannot share textures with the engine (%s); frames are read back\n",p_SDL_GetError());
+    }
+#endif
+    return p_SDL_CreateRenderer(target,name);
+}
 static void fingers_release(int slot);
 #ifdef __ANDROID__
 static int touch_visible=1;
@@ -108,12 +127,108 @@ int eh_desktop_background(void){return android_background||android_unfocused;}
 static int touch_visible;
 #endif
 #ifdef __ANDROID__
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+static EGLDisplay egl_display=EGL_NO_DISPLAY;static EGLSurface egl_surface=EGL_NO_SURFACE;static EGLContext egl_context=EGL_NO_CONTEXT;static void *gles_library; /* the engine's own context, below */
 static void android_core_current(void);
 #define core_current() android_core_current()
 #else
 #define core_current() do{if(gl_context)p_SDL_GL_MakeCurrent(gl_window,gl_context);}while(0)
 #endif
+static void present_start(void);static void present_stop(void);static void present_lost(void);
 static unsigned texture_w,texture_h;static unsigned source_rate=48000;static int touch_system;static SDL_FRect picture;static int output_w,output_h;
+/* Rewind (host.c): offered in this game, and running now. Computers show a button at the picture's top right while the
+   mouse moves, when a game starts and while the game goes back; phones have it beside fast forward. */
+static int rewind_on,rewind_running,rewind_pressed,rewind_mouse;static Uint64 rewind_seen_until;
+enum{REWIND_SHOWN_MS=3000,REWIND_FIRST_MS=8000};
+/* Whether a point of the window (output pixels) is on the computers' rewind button while it can be used. */
+static int over_rewind_button(float x,float y){
+#ifdef __ANDROID__
+    (void)x;(void)y;return 0;
+#else
+    if(!rewind_on||picture.w<=0||picture.h<=0)return 0;
+    float bx,by,bw,bh;eh_rewind_button(picture.w,picture.h,&bx,&by,&bw,&bh);
+    x-=picture.x+bx;y-=picture.y+by;return x>=0&&y>=0&&x<bw&&y<bh;
+#endif
+}
+/* Sound (Linux, Android). The clock paces the game, so what waits for the card (the reserve) is only what was put there:
+   without one, every late frame was a hole, and a game below full speed was nothing but holes. A frame's sound is
+   collected and handed over once (some engines send it sample by sample). The reserve starts as silence, grows when it
+   ran dry although no frame froze, and is held by playing up to 0.5% faster or slower. A game that cannot keep up has its sound
+   stretched at the same pitch (timestretch.c). */
+#define SOUND_BLOCK 8192
+#define SOUND_SLACK_MAX 48.0
+static int16_t sound_in[SOUND_BLOCK*2],sound_out[SOUND_BLOCK*2];static unsigned sound_count,sound_out_count,sound_dry;
+static int sound_fresh=1;static double sound_chunk_ms=20,sound_slack_ms=8,sound_tempo=1,sound_work=0,sound_level=0,sound_ratio=0;
+static void sound_restart(void){sound_count=0;sound_out_count=0;sound_fresh=1;sound_tempo=1;sound_work=0;eh_stretch_reset();}
+static void sound_open(void){
+    SDL_AudioSpec device;int frames=0;memset(&device,0,sizeof(device));
+    if(p_SDL_GetAudioDeviceFormat(p_SDL_GetAudioStreamDevice(audio),&device,&frames)&&frames>0&&device.freq>0){
+        sound_chunk_ms=frames*1000.0/device.freq;
+        fprintf(stderr,"Sound: %d Hz, taken %.1f ms at a time\n",device.freq,sound_chunk_ms);
+        if(sound_chunk_ms<5)sound_chunk_ms=5;
+        if(sound_chunk_ms>60)sound_chunk_ms=60;
+    }
+    sound_ratio=0;eh_stretch_rate(source_rate);sound_restart();
+}
+static void sound_put(void){if(sound_out_count)p_SDL_PutAudioStreamData(audio,sound_out,(int)sound_out_count*4);sound_out_count=0;}
+static void sound_sample(int16_t l,int16_t r){sound_out[sound_out_count*2]=l;sound_out[sound_out_count*2+1]=r;if(++sound_out_count==SOUND_BLOCK)sound_put();}
+static void sound_flush(void){
+    if(sound_tempo>=1&&eh_stretch_idle())p_SDL_PutAudioStreamData(audio,sound_in,(int)sound_count*4);
+    else{for(unsigned i=0;i<sound_count;i++)eh_stretch_push(sound_in[i*2],sound_in[i*2+1],sound_tempo,sound_sample);sound_put();}
+    sound_count=0;
+}
+void eh_desktop_audio(const int16_t *samples,size_t frames,int volume,int mute){
+    if(!audio||!samples||frames>1024*1024)return;
+    while(frames){
+        size_t n=SOUND_BLOCK-sound_count;if(n>frames)n=frames;
+        int16_t *to=sound_in+sound_count*2;
+        if(mute)memset(to,0,n*4);
+        else if(volume>=100)memcpy(to,samples,n*4);
+        else for(size_t i=0;i<n*2;i++)to[i]=eh_audio_scale(samples[i],volume);
+        sound_count+=(unsigned)n;samples+=n*2;frames-=n;
+        if(sound_count==SOUND_BLOCK)sound_flush();
+    }
+}
+/* One frame is done: work_ms is the time it took, speed the fast-forward speed in per cent. */
+void eh_desktop_audio_frame(double work_ms,unsigned speed){
+    static double waited;waited+=work_ms;
+    if(!audio||!sound_count||!speed)return;
+    work_ms=waited;waited=0; /* with the calls that brought no sound */
+    const double per_ms=source_rate*(speed/100.0)/1000.0,frame_ms=sound_count/per_ms;
+    double target=sound_chunk_ms+sound_slack_ms;
+    double reserve=p_SDL_GetAudioStreamQueued(audio)/4/per_ms,ratio=speed/100.0;
+    if(speed!=100){
+        if(!eh_stretch_idle()||sound_tempo<1){sound_tempo=1;eh_stretch_reset();}
+        sound_fresh=0;
+    }else{
+        double work=work_ms/frame_ms;if(work>3)work=3;
+        sound_work+=(work-sound_work)*0.1;
+        /* Stretching holds back up to 55 ms before the first of it comes out. */
+        if((sound_work>0.97||sound_tempo<1)&&sound_slack_ms<56)target=sound_chunk_ms+56;
+        const int dry=!sound_fresh&&reserve<0.5;
+        if(dry){
+            sound_dry++;
+            /* A frozen frame (shaders, a loading screen) is beyond any reserve and says nothing about its size. */
+            if(work_ms<60&&sound_slack_ms<SOUND_SLACK_MAX)sound_slack_ms+=8;
+        }
+        if(dry||sound_fresh){
+            static const int16_t silence[2048];
+            for(unsigned left=(unsigned)(target*per_ms);left;){unsigned n=left<1024?left:1024;p_SDL_PutAudioStreamData(audio,silence,(int)n*4);left-=n;}
+            reserve=sound_level=target;sound_fresh=0;
+        }
+        sound_level+=(reserve-sound_level)*0.1;
+        sound_tempo=eh_audio_clock_tempo(sound_tempo,reserve,target,sound_work);
+        if(sound_tempo>=1)ratio=eh_audio_clock_rate(sound_level,target);
+    }
+    /* Far too much waiting (the card stalled, or a game caught up after a freeze): leave this frame out. */
+    if(reserve>(target+100)*(speed>100?2:1)){sound_count=0;return;}
+    if(fabs(ratio-sound_ratio)>0.0004||(ratio==1&&sound_ratio!=1)){sound_ratio=ratio;p_SDL_SetAudioStreamFrequencyRatio(audio,(float)ratio);}
+    sound_flush();
+}
+/* Times the sound ran out this session, for its summary. */
+unsigned eh_desktop_audio_dry(void){return sound_dry;}
 static int ensure(void){
     if(library){return 1;}
     library=open_library();if(!library){fprintf(stderr,"SDL3 runtime is unavailable\n");return 0;}
@@ -261,10 +376,10 @@ int eh_desktop_open(double rate,int hidden){
         if(!wl_open()){embed_parent=0;p_SDL_SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS",NULL);}
     }else if(embed_parent){
         window=p_SDL_CreateWindow("EmuHall game",960,720,SDL_WINDOW_BORDERLESS|SDL_WINDOW_HIDDEN|SDL_WINDOW_HIGH_PIXEL_DENSITY);
-        if(window)renderer=p_SDL_CreateRenderer(window,NULL);
+        if(window)renderer=make_renderer(window,NULL);
         if(!window||!renderer||!x11_attach()){
             fprintf(stderr,"The game could not be placed in the launcher's window; it opens in its own window\n");
-            if(renderer)p_SDL_DestroyRenderer(renderer);renderer=NULL;
+            if(renderer)p_SDL_DestroyRenderer(renderer);renderer=NULL;sharing=0;
             if(window)p_SDL_DestroyWindow(window);window=NULL;embed_parent=0;x11.active=0;
         }
     }
@@ -272,13 +387,14 @@ int eh_desktop_open(double rate,int hidden){
     if(!window)window=p_SDL_CreateWindow("EmuHall",960,720,SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY|(hidden?SDL_WINDOW_HIDDEN:0));
 #endif
    if(!window)return 0;
-    if(!renderer)renderer=p_SDL_CreateRenderer(window,NULL);
+    if(!renderer)renderer=make_renderer(window,NULL);
     if(!renderer)return 0;
+    present_start();
     p_SDL_SetRenderVSync(renderer,0); /* Core-rate scheduling is independent of monitor refresh. */
     if(p_SDL_InitSubSystem(SDL_INIT_AUDIO)){
         audio_ready=1;SDL_AudioSpec spec;memset(&spec,0,sizeof(spec));spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=(int)rate;
         audio=p_SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&spec,NULL,NULL);
-        if(audio)p_SDL_ResumeAudioStreamDevice(audio);else fprintf(stderr,"SDL audio unavailable: %s\n",p_SDL_GetError());
+        if(audio){sound_open();p_SDL_ResumeAudioStreamDevice(audio);}else fprintf(stderr,"SDL audio unavailable: %s\n",p_SDL_GetError());
     }
 #if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
     if(x11.active&&!hidden)x11_show(1);
@@ -317,7 +433,7 @@ int eh_desktop_poll(void){
         /* Home, the app switcher or a call: pause at once (the launcher shows the pause menu). Coming back to a
            paused player shows that menu again instead of a frozen picture. */
         if(e.type==SDL_EVENT_WILL_ENTER_BACKGROUND||e.type==SDL_EVENT_DID_ENTER_BACKGROUND){
-            if(!android_background){android_background=1;key_pad=0;if(!menu_handoff)result|=1;}
+            if(!android_background){android_background=1;key_pad=0;if(!menu_handoff)result|=1|8;}
         }
         /* Back on screen while the game waits in the launcher's menu: bring the launcher forward (sending this task
            back left a black window or the home screen). */
@@ -326,15 +442,19 @@ int eh_desktop_poll(void){
            pause menu's own hand-off also takes the focus; its audio is the menu's business (eh_desktop_pause). */
         if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST&&!android_unfocused){
             android_unfocused=1;key_pad=0;for(int i=0;i<10;i++)fingers_release(i);
-            if(audio&&!menu_handoff){p_SDL_PauseAudioStreamDevice(audio);p_SDL_ClearAudioStream(audio);}
+            if(audio&&!menu_handoff){p_SDL_PauseAudioStreamDevice(audio);p_SDL_ClearAudioStream(audio);sound_restart();}
         }
         if(e.type==SDL_EVENT_WINDOW_FOCUS_GAINED&&android_unfocused){
-            android_unfocused=0;if(audio&&!menu_handoff){p_SDL_ClearAudioStream(audio);p_SDL_ResumeAudioStreamDevice(audio);}
+            android_unfocused=0;if(audio&&!menu_handoff){p_SDL_ClearAudioStream(audio);sound_restart();p_SDL_ResumeAudioStreamDevice(audio);}
         }
 #endif
+        if(e.type==SDL_EVENT_RENDER_DEVICE_RESET)present_lost();
         if(e.type==SDL_EVENT_QUIT||e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED)result|=2;
         int toggle=0;
-        if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN&&e.button.button==SDL_BUTTON_LEFT&&e.button.clicks==2&&!touch_system&&!touch_visible)toggle=1;
+        if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN&&e.button.button==SDL_BUTTON_LEFT&&e.button.clicks==2&&!touch_system&&!touch_visible){
+            int ww=0,wh=0;p_SDL_GetWindowSize(window,&ww,&wh);
+            toggle=ww<=0||wh<=0||!over_rewind_button(e.button.x*output_w/ww,e.button.y*output_h/wh);
+        }
         if(e.type==SDL_EVENT_KEY_DOWN&&!e.key.repeat){
             if(e.key.scancode==SDL_SCANCODE_ESCAPE||e.key.scancode==SDL_SCANCODE_SPACE||e.key.scancode==SDL_SCANCODE_AC_BACK)result|=1;
             if(e.key.scancode==SDL_SCANCODE_F11)toggle=1;
@@ -385,18 +505,46 @@ int eh_desktop_key(int key){
     if(key==16)return keys&&count>SDL_SCANCODE_RSHIFT&&(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
     return keys&&sc>SDL_SCANCODE_UNKNOWN&&(int)sc<count&&keys[sc];
 }
-int16_t eh_desktop_pointer(unsigned id){
-    if(id==3)return window?1:0;
-    if(!window||!picture.w||!picture.h)return id==2?0:-32768;
-    float x=0,y=0;SDL_MouseButtonFlags buttons=p_SDL_GetMouseState(&x,&y);int ww=0,wh=0;
+/* The mouse over the game, in the window's output pixels: 0 when there is nothing to measure it against. */
+static int mouse_at(float *x,float *y,int *pressed){
+    if(!window||picture.w<=0||picture.h<=0)return 0;
+    SDL_MouseButtonFlags buttons=p_SDL_GetMouseState(x,y);int ww=0,wh=0;
     p_SDL_GetWindowSize(window,&ww,&wh);
 #if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
-    if(wl.active){x=wl.x;y=wl.y;buttons=wl.buttons;ww=output_w;wh=output_h;}
+    if(wl.active){*x=wl.x;*y=wl.y;buttons=wl.buttons;ww=output_w;wh=output_h;}
 #endif
     if(ww<=0||wh<=0)return 0;
-    x=x*output_w/ww-picture.x;y=y*output_h/wh-picture.y;
+    *x=*x*output_w/ww;*y=*y*output_h/wh;*pressed=(buttons&SDL_BUTTON_LMASK)!=0;return 1;
+}
+void eh_desktop_rewind(int on,int running){
+    if(on&&!rewind_on)rewind_seen_until=p_SDL_GetTicksNS()+(Uint64)REWIND_FIRST_MS*1000000;
+    if(!on)rewind_pressed=0;
+    rewind_on=on;rewind_running=running;
+}
+#ifndef __ANDROID__
+int eh_desktop_rewind_button(void){return rewind_on;}
+/* The button works while it is held. The press must start on it: a mouse dragged over it changes nothing. */
+int eh_desktop_rewind_held(void){
+    float x=0,y=0;int pressed=0;static float last_x=-1,last_y=-1;
+    if(!rewind_on||!eh_desktop_focus()||!mouse_at(&x,&y,&pressed)){rewind_pressed=0;return 0;}
+    if(x!=last_x||y!=last_y){
+        if(last_x>=0)rewind_seen_until=p_SDL_GetTicksNS()+(Uint64)REWIND_SHOWN_MS*1000000;
+        last_x=x;last_y=y;
+    }
+    if(!pressed)rewind_pressed=0;else if(!rewind_mouse)rewind_pressed=over_rewind_button(x,y);
+    rewind_mouse=pressed;return rewind_pressed;
+}
+#endif
+int16_t eh_desktop_pointer(unsigned id){
+    if(id==3)return window?1:0;
+    float x=0,y=0;int pressed=0;
+    if(!window||!picture.w||!picture.h)return id==2?0:-32768;
+    if(!mouse_at(&x,&y,&pressed))return 0;
+    /* A click on the rewind button is not a touch on the console's screen. */
+    if(id==2&&(rewind_pressed||over_rewind_button(x,y)))return 0;
+    x-=picture.x;y-=picture.y;
     int inside=x>=0&&y>=0&&x<picture.w&&y<picture.h;
-    if(id==2)return inside&&(buttons&SDL_BUTTON_LMASK)?1:0;
+    if(id==2)return inside&&pressed?1:0;
     if(!inside)return -32768;
     return id==0?(int16_t)(x*65534/picture.w-32767):id==1?(int16_t)(y*65534/picture.h-32767):0;
 }
@@ -541,6 +689,11 @@ static const touch_profile touch_profiles[]={
     {" pce pcecd ",FACE_TWO,{{EH_B,"II",0,0x2A3140,WHITE},{EH_A,"I",0,0x2A3140,WHITE},NO_FACE,NO_FACE},NULL,NULL,NULL,NULL,"SELECT","RUN",STICK_NONE,0},
     {" ngp ngpc ",FACE_TWO,{{EH_B,"A",0,0x2C3343,WHITE},{EH_A,"B",0,0x2C3343,WHITE},NO_FACE,NO_FACE},NULL,NULL,NULL,NULL,NULL,"OPTION",STICK_NONE,0},
     {" ws wsc ",FACE_TWO,{{EH_B,"B",0,0x2C3343,WHITE},{EH_A,"A",0,0x2C3343,WHITE},NO_FACE,NO_FACE},NULL,NULL,NULL,NULL,NULL,"START",STICK_NONE,0},
+    /* Geolith: A, B, C and D are the RetroPad's bottom, right, left and top buttons; the Neo Geo CD pad's colours. */
+    {" neogeo neogeocd ",FACE_DIAMOND,{{EH_X,"D",0,0x3D6FC4,WHITE},{EH_A,"B",0,0xD9B23A,0x2B2410},{EH_B,"A",0,0xC8434F,WHITE},{EH_Y,"C",0,0x3FA36B,WHITE}},NULL,NULL,NULL,NULL,"SELECT","START",STICK_NONE,0},
+    /* Dreamcast: Y on top, B right, A at the bottom, X left (Flycast's RetroPad mapping by position); the analog triggers
+       are L and R. Most of its 3D games are played with the stick. */
+    {" dreamcast ",FACE_DIAMOND,{{EH_X,"Y",0,0x3FA36B,WHITE},{EH_A,"B",0,0x3D6FC4,WHITE},{EH_B,"A",0,0xC8434F,WHITE},{EH_Y,"X",0,0xD9B23A,0x2B2410}},NULL,NULL,"L","R",NULL,"START",STICK_FIRST,0},
     {" a2600 ",FACE_ONE,{{EH_B,"FIRE",0,0xA43B42,WHITE},NO_FACE,NO_FACE,NO_FACE},NULL,NULL,NULL,NULL,"SELECT","RESET",STICK_NONE,0},
     {" a7800 ",FACE_TWO,{{EH_B,"1",0,0xA43B42,WHITE},{EH_A,"2",0,0xA43B42,WHITE},NO_FACE,NO_FACE},NULL,NULL,NULL,NULL,"SELECT","PAUSE",STICK_NONE,0},
     {" n64 ",FACE_TWO,{{EH_Y,"B",0,0x328A71,WHITE},{EH_B,"A",0,0x416CBD,WHITE},NO_FACE,NO_FACE},"L","R","Z",NULL,NULL,"START",STICK_FIRST,1},
@@ -613,9 +766,17 @@ void eh_desktop_touch_shortcuts(int on){
 /* Groups the person can move and resize (the launcher's touch-button editor, TouchLayoutEditor.tsx). */
 enum{TG_DPAD,TG_FACE,TG_LEFT,TG_RIGHT,TG_MENU,TG_SAVES,TG_LOADS,TG_SHORTCUTS,TG_COUNT};
 typedef struct{float x,y,w,h;int button;const char *label;int shape,glyph,group;uint32_t fill,ink;} touch_key;
-/* Actions (each on a tap): 1..4 = save 1, load 1, save 2, load 2; 5 = fast forward, 6 = pause menu. */
-enum{TOUCH_ACTIONS=6,ACTION_FAST=5,ACTION_PAUSE=6};
-static const char *const action_labels[TOUCH_ACTIONS]={"SAVE 1","LOAD 1","SAVE 2","LOAD 2","FAST","MENU"};
+/* Actions (each on a tap): 1..4 = save 1, load 1, save 2, load 2; 5 = fast forward, 6 = pause menu. 7 = rewind, which
+   works while it is held; without rewind it has no size, and nothing sees it. */
+enum{TOUCH_ACTIONS=7,ACTION_FAST=5,ACTION_PAUSE=6,ACTION_REWIND=7};
+#ifdef __ANDROID__
+int eh_desktop_rewind_button(void){return rewind_on&&touch_shortcuts;}
+int eh_desktop_rewind_held(void){
+    if(eh_desktop_rewind_button())for(int i=0;i<10;i++)if(fingers[i].down&&fingers[i].action==ACTION_REWIND)return 1;
+    return 0;
+}
+#endif
+static const char *const action_labels[TOUCH_ACTIONS]={"SAVE 1","LOAD 1","SAVE 2","LOAD 2","FAST","MENU","REWIND"};
 /* The right stick travels as a key (so it moves and scales with the face buttons) with this button number. */
 #define KEY_RSTICK 30
 static int key_group(int button){
@@ -668,7 +829,7 @@ static unsigned touch_layout_base(float w,float h,touch_key *keys,touch_key *act
         if(p->r2)keys[n++]=(touch_key){w-0.32f*u-2*bw,y,bw,bh,EH_R2,p->r2,SHAPE_PILL,0,0,0,0};
         /* Saves and loads in one row in the top-left corner, level with the shortcut buttons in the top-right, over
            the bar above the picture (each pair moves as a group). */
-        float aw=0.95f*a,gap=0.1f*a,ax=0.3f*a,ay=0.3f*a+(0.78f*a-0.5f*a)/2;const int column[4]={0,2,1,3};
+        float aw=(rewind_on?0.9f:0.95f)*a,gap=(rewind_on?0.08f:0.1f)*a,ax=0.3f*a,ay=0.3f*a+(0.78f*a-0.5f*a)/2;const int column[4]={0,2,1,3};
         for(int i=0;i<4;i++)actions[i]=(touch_key){ax+column[i]*(aw+gap),ay,aw,0.5f*a,-1,action_labels[i],SHAPE_PILL,0,0,0,0};
     }else{
         /* Shoulders in the top corners, like a handheld's. */
@@ -685,7 +846,11 @@ static unsigned touch_layout_base(float w,float h,touch_key *keys,touch_key *act
     }
     /* Shortcuts: sideways between the shoulders at the top; upright in the top-right corner, over the bar above the
        picture. */
-    float sb=0.78f*a,sg=0.2f*a,sx=upright?w-0.3f*a-2*sb-sg:w/2-sb-sg/2,sy=0.3f*a;
+    float sb=(upright&&rewind_on?0.7f:0.78f)*a,sg=(upright&&rewind_on?0.12f:0.2f)*a,sy=0.3f*a;
+    float row=(rewind_on?3:2)*sb+(rewind_on?2:1)*sg,sx=upright?w-0.3f*a-row:w/2-row/2;
+    /* Rewind first, then fast forward: back on the left, ahead on the right. */
+    actions[6]=(touch_key){0,0,0,0,-1,action_labels[6],SHAPE_ROUND,0,0,0,0};
+    if(rewind_on){actions[6].x=sx;actions[6].y=sy;actions[6].w=actions[6].h=sb;sx+=sb+sg;}
     actions[4]=(touch_key){sx,sy,sb,sb,-1,action_labels[4],SHAPE_ROUND,0,0,0,0};
     actions[5]=(touch_key){sx+sb+sg,sy,sb,sb,-1,action_labels[5],SHAPE_ROUND,0,0,0,0};
     for(unsigned k=0;k<n;k++)keys[k].group=key_group(keys[k].button);
@@ -720,12 +885,12 @@ static void touch_adjust_apply(float w,float h,touch_key *keys,unsigned n,touch_
         if(dx==0&&dy==0&&s==1)continue;
         float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;
         if(g==TG_DPAD){x0=*px-*pr;x1=*px+*pr;y0=*py-*pr;y1=*py+*pr;}
-        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){touch_key *key=k<n?&keys[k]:&actions[k-n];if(key->group!=g)continue;
+        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){touch_key *key=k<n?&keys[k]:&actions[k-n];if(key->group!=g||key->w<=0)continue;
             x0=fminf(x0,key->x);y0=fminf(y0,key->y);x1=fmaxf(x1,key->x+key->w);y1=fmaxf(y1,key->y+key->h);}
         if(x1<x0)continue;
         float cx=(x0+x1)/2,cy=(y0+y1)/2,nx=cx+dx,ny=cy+dy;
         if(g==TG_DPAD){*px=nx+(*px-cx)*s;*py=ny+(*py-cy)*s;*pr*=s;continue;}
-        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){touch_key *key=k<n?&keys[k]:&actions[k-n];if(key->group!=g)continue;
+        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){touch_key *key=k<n?&keys[k]:&actions[k-n];if(key->group!=g||key->w<=0)continue;
             key->x=nx+(key->x-cx)*s;key->y=ny+(key->y-cy)*s;key->w*=s;key->h*=s;}
     }
 }
@@ -744,7 +909,7 @@ int eh_desktop_touch_describe(char *out,size_t cap){
     for(int o=0;o<2;o++){
         float w=o?small:big,h=o?big:small;touch_key keys[16],actions[TOUCH_ACTIONS];float px,py,pr;unsigned n=touch_layout_base(w,h,keys,actions,&px,&py,&pr);
         PUT("%s\"%s\":{\"aspect\":%.4f,\"pad\":[%.4f,%.4f,%.4f],\"keys\":[",o?",":"",o?"portrait":"landscape",w/h,px/w,py/h,pr/w);
-        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){const touch_key *key=k<n?&keys[k]:&actions[k-n];
+        for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){const touch_key *key=k<n?&keys[k]:&actions[k-n];if(key->w<=0)continue;
             PUT("%s[%d,%.4f,%.4f,%.4f,%.4f,%d,%d,\"%s\"]",k?",":"",key->group,key->x/w,key->y/h,key->w/w,key->h/h,key->shape,key->glyph,key->label?key->label:"");}
         PUT("]}");
     }
@@ -752,7 +917,7 @@ int eh_desktop_touch_describe(char *out,size_t cap){
 #undef PUT
     return 1;
 }
-static int touch_hit(const touch_key *k,float x,float y,float margin){float m=k->w*margin;return x>=k->x-m&&x<=k->x+k->w+m&&y>=k->y-m&&y<=k->y+k->h+m;}
+static int touch_hit(const touch_key *k,float x,float y,float margin){float m=k->w*margin;return k->w>0&&x>=k->x-m&&x<=k->x+k->w+m&&y>=k->y-m&&y<=k->y+k->h+m;}
 uint32_t eh_desktop_touch_buttons(void){
     if(!touch_visible||output_w<=0||output_h<=0)return 0;
     touch_key keys[16],actions[TOUCH_ACTIONS];float px,py,pr;unsigned n=touch_layout(keys,actions,&px,&py,&pr);uint32_t buttons=0;
@@ -814,7 +979,7 @@ static void touch_event(const SDL_Event *e){
             if(in_rect(stick_switch(px,py,pr),e->tfinger.x*output_w,e->tfinger.y*output_h,0.3f))touch_stick_session=!touch_stick_on();
             return;
         }
-        if(a<0||a>TOUCH_ACTIONS)return;
+        if(a<0||a>TOUCH_ACTIONS||a==ACTION_REWIND)return; /* rewind acted while it was held */
         /* A tap acts when the finger lifts on its button (sliding off cancels it). */
         if(e->type==SDL_EVENT_FINGER_UP&&a&&output_w>0&&output_h>0&&(a>4?touch_shortcuts:touch_visible)){
             touch_key keys[16],actions[TOUCH_ACTIONS];float px,py,pr;touch_layout(keys,actions,&px,&py,&pr);
@@ -956,19 +1121,25 @@ static void draw_capsule_key(const touch_key *k,int on,float strength){
     fill_capsule(r,rgb(on?0x3A4659:KEY_DARK,(on?0.85f:0.62f)*strength));
     draw_label(k->label,r.x+r.w/2,r.y+r.h/2,r.h*0.36f,r.w*0.78f,KEY_LIGHT,0.92f);
 }
-/* Fast forward (two arrowheads, lit while on) and the pause menu (three bars). */
+/* Two arrowheads pointing back, s half their width. */
+static void draw_rewind_icon(float cx,float cy,float s,SDL_FColor ink){
+    fill_triangle((SDL_FPoint){cx,cy-s*.8f},(SDL_FPoint){cx-s,cy},(SDL_FPoint){cx,cy+s*.8f},ink);
+    fill_triangle((SDL_FPoint){cx+s,cy-s*.8f},(SDL_FPoint){cx,cy},(SDL_FPoint){cx+s,cy+s*.8f},ink);
+}
+/* Rewind and fast forward (two arrowheads, lit while on) and the pause menu (three bars). */
 static void draw_shortcuts(const touch_key *actions){
     extern int eh_fast_forward_on(void);
     for(int a=4;a<TOUCH_ACTIONS;a++){
-        const touch_key *k=&actions[a];float cx=k->x+k->w/2,cy=k->y+k->h/2,r=k->w/2;int pressed=0;
+        const touch_key *k=&actions[a];float cx=k->x+k->w/2,cy=k->y+k->h/2,r=k->w/2;int pressed=0;if(k->w<=0)continue;
         for(unsigned f=0;f<10;f++)if(fingers[f].down&&fingers[f].action==a+1)pressed=1;
-        int on=a+1==ACTION_FAST&&eh_fast_forward_on();
+        int on=a+1==ACTION_REWIND?rewind_running:a+1==ACTION_FAST&&eh_fast_forward_on();
         fill_circle(cx,cy,r,on?(SDL_FColor){.25f,.72f,.91f,.75f*fade}:rgb(pressed?0x3A4659:KEY_DARK,pressed?0.85f:0.62f));
         SDL_FColor ink=rgb(0xF3F5FB,.92f);float s=r*0.42f;
         if(a+1==ACTION_FAST){
             fill_triangle((SDL_FPoint){cx-s,cy-s*.8f},(SDL_FPoint){cx,cy},(SDL_FPoint){cx-s,cy+s*.8f},ink);
             fill_triangle((SDL_FPoint){cx,cy-s*.8f},(SDL_FPoint){cx+s,cy},(SDL_FPoint){cx,cy+s*.8f},ink);
-        }else{
+        }else if(a+1==ACTION_REWIND)draw_rewind_icon(cx,cy,s,ink);
+        else{
             p_SDL_SetRenderDrawColor(renderer,243,245,251,(Uint8)(235*fade));
             for(int i=-1;i<=1;i++){SDL_FRect bar={cx-s,cy+i*s*0.6f-s*0.11f,2*s,s*0.22f};p_SDL_RenderFillRect(renderer,&bar);}
         }
@@ -1206,8 +1377,9 @@ PHONE_ONLY static void draw_pause_hint(long left_ms){
    and the same pixel sizes, so a game on Linux looks as it does on Windows. Phones keep the density-scaled cards above.
    Windows' fonts are sized by cell height; this font by its capitals, so one Windows text height `h` is a capital
    of 0.6 h (this font is condensed, so a little taller than Segoe UI's) whose top sits 0.27 h into the line. ---- */
+static float pc_line=1; /* the boxes' border, thicker on a large picture */
 static void pc_box(SDL_FRect r,float radius,SDL_FColor border,SDL_FColor fill){
-    fill_rounded(r,radius,border);fill_rounded((SDL_FRect){r.x+1,r.y+1,r.w-2,r.h-2},fmaxf(0,radius-1),fill);
+    float b=pc_line;fill_rounded(r,radius,border);fill_rounded((SDL_FRect){r.x+b,r.y+b,r.w-2*b,r.h-2*b},fmaxf(0,radius-b),fill);
 }
 static void pc_text(const char *text,float left,float top,float right,float h,Uint8 r,Uint8 g,Uint8 b,float alpha){
     char line[160];float cap=h*0.6f;if(right-left<=cap)return;
@@ -1215,88 +1387,104 @@ static void pc_text(const char *text,float left,float top,float right,float h,Ui
 }
 static SDL_FColor pc_rgb(int r,int g,int b,float a){return (SDL_FColor){r/255.0f,g/255.0f,b/255.0f,a};}
 static char notice_text[128];static Uint64 notice_at;
-void eh_desktop_notice(const char *text){if(!renderer||!text)return;snprintf(notice_text,sizeof(notice_text),"%s",text);notice_at=p_SDL_GetTicksNS();}
+void eh_desktop_notice(const char *text){if(!renderer||!text)return;snprintf(notice_text,sizeof(notice_text),"%s",text);
+    /* One that takes another's place (the rewind counting down) does not come in again. */
+    notice_at=p_SDL_GetTicksNS()-(notice_at?220000000u:0);}
 static void draw_pc_overlay(long hint_left_ms){
     float x=fmaxf(picture.x,0),y=fmaxf(picture.y,0),width=fminf(picture.x+picture.w,(float)output_w)-x,height=fminf(picture.y+picture.h,(float)output_h)-y;
     if(width<160||height<120)return;
-    float margin=width<640?12:24,notification_y=y+margin;
+    /* k: 1 up to 1080 lines, larger on 2K and 4K, so everything here keeps its share of the picture. */
+    float k=eh_overlay_scale(height),margin=(width<640?12:24)*k,notification_y=y+margin;pc_line=floorf(k+0.25f);
     SDL_FColor panel=pc_rgb(8,18,32,1),edge=pc_rgb(42,75,111,1),blue=pc_rgb(0,174,255,1);
     p_SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
     extern int eh_fps_overlay(void);int fps=eh_fps_overlay();
-    if(fps>=0){char value[40];snprintf(value,sizeof(value),"%.1f FPS",fps/1000.0);SDL_FRect box={x+width-margin-100,y+margin,100,30};
-        pc_box(box,3.5f,pc_rgb(45,140,205,1),panel);pc_text(value,box.x+10,box.y+5,box.x+box.w,17,225,241,255,1);}
+    if(fps>=0){char value[40];snprintf(value,sizeof(value),"%.1f FPS",fps/1000.0);SDL_FRect box={x+width-margin-100*k,y+margin,100*k,30*k};
+        pc_box(box,3.5f*k,pc_rgb(45,140,205,1),panel);pc_text(value,box.x+10*k,box.y+5*k,box.x+box.w,17*k,225,241,255,1);}
+    Uint64 now=p_SDL_GetTicksNS();
+    if(rewind_on&&(rewind_running||rewind_pressed||now<rewind_seen_until)){
+        /* Leaves over its last 400 ms. */
+        float alpha=rewind_running||rewind_pressed?1.0f:fminf(1.0f,(rewind_seen_until-now)/4e8f);SDL_FRect box;
+        eh_rewind_button(picture.w,picture.h,&box.x,&box.y,&box.w,&box.h);box.x+=picture.x;box.y+=picture.y;
+        pc_box(box,5*k,pc_rgb(45,140,205,alpha),rewind_running?pc_rgb(20,94,150,alpha):pc_rgb(8,18,32,alpha));
+        draw_rewind_icon(box.x+20*k,box.y+box.h/2,9*k,pc_rgb(225,241,255,alpha));
+        pc_text("REWIND",box.x+38*k,box.y+8*k,box.x+box.w-4*k,18*k,225,241,255,alpha);
+    }
     if(hint_left_ms>0){
         /* Fades over its last 400 ms, as the other cards leave. */
-        float alpha=fminf(1.0f,hint_left_ms/400.0f),card_width=fminf(width-2*margin-(fps>=0?110:0),600),font=width<640?15:18;
-        SDL_FRect hint={x+margin,y+margin,card_width,62};
-        pc_box(hint,5,pc_rgb(45,140,205,alpha),pc_rgb(8,18,32,alpha));
-        pc_text("Hold SELECT or press Esc",hint.x+14,hint.y+10,hint.x+hint.w-12,font,225,241,255,alpha);
-        pc_text("to open the pause menu.",hint.x+14,hint.y+33,hint.x+hint.w-12,font,225,241,255,alpha);
-        notification_y=hint.y+hint.h+10;
+        float alpha=fminf(1.0f,hint_left_ms/400.0f),card_width=fminf(width-2*margin-(fps>=0?110*k:rewind_on?126*k:0),600*k),font=(width<640?15:18)*k;
+        SDL_FRect hint={x+margin,y+margin,card_width,62*k};
+        pc_box(hint,5*k,pc_rgb(45,140,205,alpha),pc_rgb(8,18,32,alpha));
+        pc_text("Hold SELECT or press Esc",hint.x+14*k,hint.y+10*k,hint.x+hint.w-12*k,font,225,241,255,alpha);
+        pc_text("to open the pause menu.",hint.x+14*k,hint.y+33*k,hint.x+hint.w-12*k,font,225,241,255,alpha);
+        notification_y=hint.y+hint.h+10*k;
     }
     static eh_ra_notification_t notification;
     if(eh_ra_notification(&notification)){
-        float th=fminf(24,fmaxf(16,floorf(height/36))),card_width=fminf(width-2*margin,540),card_height=th*4+24;
+        float th=fminf(24,fmaxf(16,floorf(height/36)))*k,card_width=fminf(width-2*margin,540*k),card_height=th*4+24*k;
         SDL_FRect card={x+margin,notification_y,card_width,card_height};
-        pc_box(card,6,edge,panel);
-        fill_rounded((SDL_FRect){card.x+1,card.y+14,3,card.h-28},0,blue);
-        float icon=th*2,left=card.x+18,right=card.x+card.w-18;
-        if(notification.badge_ready&&card_width>300){draw_badge(&badge_texture,notification.badge_pixels,(SDL_FRect){left,card.y+18,icon,icon});left+=icon+14;}
-        float line=card.y+16;
-        pc_text(notification.heading,left,line,right,th,238,246,255,1);line+=th+7;
-        pc_text(notification.detail,left,line,right,th-2,168,190,215,1);
+        pc_box(card,6*k,edge,panel);
+        fill_rounded((SDL_FRect){card.x+k,card.y+14*k,3*k,card.h-28*k},0,blue);
+        float icon=th*2,left=card.x+18*k,right=card.x+card.w-18*k;
+        if(notification.badge_ready&&card_width>300*k){draw_badge(&badge_texture,notification.badge_pixels,(SDL_FRect){left,card.y+18*k,icon,icon});left+=icon+14*k;}
+        float line=card.y+16*k;
+        pc_text(notification.heading,left,line,right,th,238,246,255,1);line+=th+7*k;
+        pc_text(notification.detail,left,line,right,th-2*k,168,190,215,1);
         if(notification.kind==1&&notification.total){
             char progress[160];snprintf(progress,sizeof(progress),"%u / %u achievements  ·  %u / %u points%s",notification.unlocked,notification.total,notification.points,notification.points_total,notification.hardcore?"  ·  Hardcore":"");
-            pc_text(progress,left,card.y+card.h-th-19,right,th-2,136,166,198,1);
-            SDL_FRect track={left,card.y+card.h-11,right-left,3};fill_rounded(track,0,pc_rgb(30,48,70,1));
+            pc_text(progress,left,card.y+card.h-th-19*k,right,th-2*k,136,166,198,1);
+            SDL_FRect track={left,card.y+card.h-11*k,right-left,3*k};fill_rounded(track,0,pc_rgb(30,48,70,1));
             if(notification.unlocked){track.w=track.w*notification.unlocked/notification.total;fill_rounded(track,0,blue);}
         }
     }
     static eh_ra_challenge_t challenges[EH_RA_MAX_CHALLENGES];size_t count=eh_ra_challenges(challenges,EH_RA_MAX_CHALLENGES);
-    float size=fminf(64,fmaxf(32,floorf(height/14))),gap=8,right=x+width-margin,bottom=y+height-margin;
+    float size=fminf(64,fmaxf(32,floorf(height/14)))*k,gap=8*k,right=x+width-margin,bottom=y+height-margin;
     static eh_ra_progress_t progress;
     if(eh_ra_progress(&progress)){
-        float card_width=fminf(width-2*margin,380),th=fminf(20,fmaxf(14,floorf(height/42)));
-        float card_bottom=bottom-(count?size+20:0),card_height=th*3+34;
+        float card_width=fminf(width-2*margin,380*k),th=fminf(20,fmaxf(14,floorf(height/42)))*k;
+        float card_bottom=bottom-(count?size+20*k:0),card_height=th*3+34*k;
         SDL_FRect card={right-card_width,card_bottom-card_height,card_width,card_height};
-        pc_box(card,5,edge,panel);
-        float badge=th*2,left=card.x+14,end=card.x+card.w-14;
-        if(progress.badge_ready&&card_width>=270){draw_badge(&progress_texture,progress.badge_pixels,(SDL_FRect){left,card.y+15,badge,badge});left+=badge+12;}
-        float line=card.y+12;
-        pc_text(progress.pinned?"Tracking":"Achievement progress",left,line,end,th-2,136,176,212,1);line+=th+3;
-        pc_text(progress.title,left,line,end,th,238,246,255,1);line+=th+5;
+        pc_box(card,5*k,edge,panel);
+        float badge=th*2,left=card.x+14*k,end=card.x+card.w-14*k;
+        if(progress.badge_ready&&card_width>=270*k){draw_badge(&progress_texture,progress.badge_pixels,(SDL_FRect){left,card.y+15*k,badge,badge});left+=badge+12*k;}
+        float line=card.y+12*k;
+        pc_text(progress.pinned?"Tracking":"Achievement progress",left,line,end,th-2*k,136,176,212,1);line+=th+3*k;
+        pc_text(progress.title,left,line,end,th,238,246,255,1);line+=th+5*k;
         char measured[96];if(progress.has_counts)snprintf(measured,sizeof(measured),"%u / %u",progress.current,progress.target);else snprintf(measured,sizeof(measured),"%s",progress.progress);
-        pc_text(measured,left,line,end,th-2,168,190,215,1);
+        pc_text(measured,left,line,end,th-2*k,168,190,215,1);
         if(progress.progress[0]&&isfinite(progress.percent)){
-            SDL_FRect track={card.x+14,card.y+card.h-10,card.w-28,3};fill_rounded(track,0,pc_rgb(30,48,70,1));
+            SDL_FRect track={card.x+14*k,card.y+card.h-10*k,card.w-28*k,3*k};fill_rounded(track,0,pc_rgb(30,48,70,1));
             track.w*=fminf(100,fmaxf(0,progress.percent))/100;fill_rounded(track,0,blue);
         }
     }
     for(size_t i=0;i<count;i++){
         if(!challenges[i].badge_ready)continue;
-        float left=right-size-8;if(left<x+margin)break;
-        pc_box((SDL_FRect){left,bottom-size-8,size+8,size+8},4,blue,panel);
-        draw_badge(&challenge_textures[i],challenges[i].badge_pixels,(SDL_FRect){left+4,bottom-size-4,size,size});
+        float left=right-size-8*k;if(left<x+margin)break;
+        pc_box((SDL_FRect){left,bottom-size-8*k,size+8*k,size+8*k},4*k,blue,panel);
+        draw_badge(&challenge_textures[i],challenges[i].badge_pixels,(SDL_FRect){left+4*k,bottom-size-4*k,size,size});
         right=left-gap;
     }
     if(notice_at){
-        long left_ms=2500-(long)((p_SDL_GetTicksNS()-notice_at)/1000000);
+        /* A longer sentence gets the room and the time to be read. */
+        long left_ms=eh_notice_ms(notice_text)-(long)((p_SDL_GetTicksNS()-notice_at)/1000000);
         if(left_ms<=0)notice_at=0;
         else{
-            float alpha=fminf(1.0f,left_ms/400.0f),font=fminf(24,fmaxf(16,floorf(height/40))),card_width=fminf(width-2*margin,340);
-            SDL_FRect card={x+margin,y+height-margin-font-28,card_width,font+28};
-            pc_box(card,4,pc_rgb(42,75,111,alpha),pc_rgb(8,18,32,alpha));
-            pc_text(notice_text,card.x+14,card.y+12,card.x+card.w-12,font,230,242,255,alpha);
+            float alpha=fminf(1.0f,left_ms/400.0f),font=fminf(24,fmaxf(16,floorf(height/40)))*k;
+            float card_width=fminf(width-2*margin,fmaxf(340*k,text_width(notice_text,font*0.6f)+30*k));
+            SDL_FRect card={x+margin,y+height-margin-font-28*k,card_width,font+28*k};
+            pc_box(card,4*k,pc_rgb(42,75,111,alpha),pc_rgb(8,18,32,alpha));
+            pc_text(notice_text,card.x+14*k,card.y+12*k,card.x+card.w-12*k,font,230,242,255,alpha);
         }
     }
 }
 #else
-/* A one-line confirmation (saved, loaded, fast forward) for 1.6 s; where the launcher's own window can't show it. */
+/* A one-line confirmation (saved, loaded, fast forward) for 1.6 s, longer when there is more to read; where the launcher's own window can't show it. */
 static char notice_text[96];static Uint64 notice_at;
-void eh_desktop_notice(const char *text){if(!renderer||!text)return;snprintf(notice_text,sizeof(notice_text),"%s",text);notice_at=p_SDL_GetTicksNS();}
+void eh_desktop_notice(const char *text){if(!renderer||!text)return;snprintf(notice_text,sizeof(notice_text),"%s",text);
+    /* One that takes another's place (the rewind counting down) does not come in again. */
+    notice_at=p_SDL_GetTicksNS()-(notice_at?220000000u:0);}
 static void draw_notice(void){
     if(!notice_at)return;
-    long left=1600-(long)((p_SDL_GetTicksNS()-notice_at)/1000000);if(left<=0){notice_at=0;return;}
+    long left=(strlen(notice_text)>30?eh_notice_ms(notice_text):1600)-(long)((p_SDL_GetTicksNS()-notice_at)/1000000);if(left<=0){notice_at=0;return;}
     /* Room for the whole line plus a margin: a width computed to the exact text width rounded below it and cut the
        message short ("Saved to slot 2" lost its end). */
     float u=card_unit(),pad=12*u,big=9.5f*u,width=fminf((float)output_w-24*u,text_width(notice_text,big)+2*pad+12*u+10*u),height=pad*2+big;
@@ -1329,11 +1517,250 @@ static void draw_loading(void){
     char line[64];float left=cx+ring+gap;fit_text(line,sizeof(line),loading_text,x+width-pad-left+6*u,big);
     draw_text(line,left,cy-big/2,big,240,246,252,1);
 }
-int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,int smooth){
-    if(!renderer||!pixels||!w||!h||w>4096||h>4096)return 0;
+#ifndef __ANDROID__
+#ifdef _WIN32
+#include <GL/gl.h>
+#include <GL/glext.h>
+#else
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
+#endif
+/* Marks in one context's commands that the other waits for on the graphics card. */
+static GLsync (APIENTRY *sync_make)(GLenum,GLbitfield);static void (APIENTRY *sync_wait)(GLsync,GLbitfield,GLuint64);static void (APIENTRY *sync_delete)(GLsync);static void (APIENTRY *sync_flush)(void);
+static int sync_load(void){
+    if(sync_flush)return 1;
+    void *f[4]={eh_desktop_gl_proc("glFenceSync"),eh_desktop_gl_proc("glWaitSync"),eh_desktop_gl_proc("glDeleteSync"),eh_desktop_gl_proc("glFlush")};
+    if(!f[0]||!f[1]||!f[2]||!f[3])return 0;
+    memcpy(&sync_make,&f[0],sizeof(f[0]));memcpy(&sync_wait,&f[1],sizeof(f[0]));memcpy(&sync_delete,&f[2],sizeof(f[0]));memcpy(&sync_flush,&f[3],sizeof(f[0]));return 1;
+}
+void *eh_desktop_share_mark(void){void *s=(void*)sync_make(GL_SYNC_GPU_COMMANDS_COMPLETE,0);sync_flush();return s;}
+static void share_wait(void *mark){if(mark){sync_wait((GLsync)mark,0,GL_TIMEOUT_IGNORED);sync_delete((GLsync)mark);}}
+static void share_forget_mark(void *mark){if(mark)sync_delete((GLsync)mark);}
+static int share_possible(void){return sharing&&sync_load();}
+static unsigned share_texture(const eh_shared_frame *frame){return frame->texture;}
+int eh_desktop_share_export(unsigned name,void **image){(void)name;*image=NULL;return 1;}
+static void share_image_free(void **image){*image=NULL;}
+static void share_forget_textures(int lost){(void)lost;}
+#else
+static EGLImageKHR (EGLAPIENTRY *image_make)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*);static EGLBoolean (EGLAPIENTRY *image_free)(EGLDisplay,EGLImageKHR);
+static EGLSyncKHR (EGLAPIENTRY *egl_sync_make)(EGLDisplay,EGLenum,const EGLint*);static EGLint (EGLAPIENTRY *egl_sync_wait)(EGLDisplay,EGLSyncKHR,EGLint);static EGLBoolean (EGLAPIENTRY *egl_sync_free)(EGLDisplay,EGLSyncKHR);
+static void (*image_bind)(unsigned,void*);static void (*gles_gen)(int,unsigned*);static void (*gles_delete)(int,const unsigned*);static void (*gles_bind)(unsigned,unsigned);static void (*gles_flush)(void);static unsigned (*gles_error)(void);
+static unsigned share_names[EH_SHARED_SLOTS],share_seen[EH_SHARED_SLOTS];
+static int share_possible(void){
+    static int known=-1;if(known>=0)return known&&egl_context!=EGL_NO_CONTEXT&&renderer&&!strcmp(p_SDL_GetRendererName(renderer),"opengles2");
+    known=0;if(egl_context==EGL_NO_CONTEXT||!renderer||getenv("EMUHALL_READ_FRAMES")||strcmp(p_SDL_GetRendererName(renderer),"opengles2"))return 0;
+    const char *has=eglQueryString(egl_display,EGL_EXTENSIONS);
+    if(!has||!strstr(has,"EGL_KHR_gl_texture_2D_image")||!strstr(has,"EGL_KHR_fence_sync")||!strstr(has,"EGL_KHR_wait_sync")){fprintf(stderr,"This phone's OpenGL ES cannot share pictures between contexts; frames are read back\n");return 0;}
+#define SHARE_LOAD(field,name) {void *f=eh_desktop_gl_proc(name);if(!f)return 0;memcpy(&field,&f,sizeof(f));}
+    SHARE_LOAD(image_make,"eglCreateImageKHR")SHARE_LOAD(image_free,"eglDestroyImageKHR")SHARE_LOAD(egl_sync_make,"eglCreateSyncKHR")SHARE_LOAD(egl_sync_wait,"eglWaitSyncKHR")SHARE_LOAD(egl_sync_free,"eglDestroySyncKHR")
+    SHARE_LOAD(image_bind,"glEGLImageTargetTexture2DOES")SHARE_LOAD(gles_gen,"glGenTextures")SHARE_LOAD(gles_delete,"glDeleteTextures")SHARE_LOAD(gles_bind,"glBindTexture")SHARE_LOAD(gles_flush,"glFlush")SHARE_LOAD(gles_error,"glGetError")
+    known=1;return 1;
+}
+void *eh_desktop_share_mark(void){EGLSyncKHR s=egl_sync_make(egl_display,EGL_SYNC_FENCE_KHR,NULL);gles_flush();return s==EGL_NO_SYNC_KHR?NULL:s;}
+static void share_wait(void *mark){if(mark){egl_sync_wait(egl_display,mark,0);egl_sync_free(egl_display,mark);}}
+static void share_forget_mark(void *mark){if(mark)egl_sync_free(egl_display,mark);}
+int eh_desktop_share_export(unsigned name,void **image){
+    const EGLint keep[]={EGL_IMAGE_PRESERVED_KHR,EGL_TRUE,EGL_NONE};
+    EGLImageKHR made=image_make(egl_display,egl_context,EGL_GL_TEXTURE_2D_KHR,(EGLClientBuffer)(uintptr_t)name,keep);
+    *image=made==EGL_NO_IMAGE_KHR?NULL:made;return *image!=NULL;
+}
+static void share_image_free(void **image){if(*image)image_free(egl_display,*image);*image=NULL;}
+/* The engine's texture under a name of the window renderer's own context (which is current). */
+static unsigned share_texture(const eh_shared_frame *frame){
+    int i=frame->slot;if(share_names[i]&&share_seen[i]==frame->generation)return share_names[i];
+    if(share_names[i])gles_delete(1,&share_names[i]);
+    share_names[i]=0;gles_gen(1,&share_names[i]);for(int n=0;n<8&&gles_error();n++){}
+    gles_bind(GL_TEXTURE_2D,share_names[i]);image_bind(GL_TEXTURE_2D,frame->image);gles_bind(GL_TEXTURE_2D,0);
+    unsigned error=gles_error();if(error){fprintf(stderr,"The engine's picture could not be opened by the window (OpenGL ES error 0x%x)\n",error);gles_delete(1,&share_names[i]);share_names[i]=0;return 0;}
+    share_seen[i]=frame->generation;return share_names[i];
+}
+static void share_forget_textures(int lost){for(int i=0;i<EH_SHARED_SLOTS;i++){if(share_names[i]&&!lost)gles_delete(1,&share_names[i]);share_names[i]=share_seen[i]=0;}}
+#endif
+#if !defined(_WIN32)&&!defined(__APPLE__)
+/* A Vulkan engine's pictures (vkhost.c, eh_vk_share). OpenGL opens the same memory: a file descriptor on Linux, a
+   hardware buffer on Android. The two sides wait for each other with the kernel's fences (EGL_ANDROID_native_fence_sync,
+   which Mesa has too). EGL's few names are declared here: the Linux build has no EGL headers. */
+#include <poll.h>
+#include "vkhost.h"
+static struct{
+    int tried,ready;void *display;
+    void *(*current_display)(void);const char *(*query)(void*,int);void *(*sync_make)(void*,unsigned,const int*);
+    int (*sync_wait)(void*,void*,int);unsigned (*sync_free)(void*,void*);int (*sync_fd)(void*,void*);
+    void (*flush)(void);void (*finish)(void);unsigned (*error)(void);void (*gen)(int,unsigned*);void (*drop)(int,const unsigned*);void (*bind)(unsigned,unsigned);
+#ifdef __ANDROID__
+    void *(*client_buffer)(const void*);void *(*image_make)(void*,void*,unsigned,void*,const int*);unsigned (*image_free)(void*,void*);void (*image_open)(unsigned,void*);
+#else
+    const unsigned char *(*text)(unsigned);void (*bytes_i)(unsigned,unsigned,unsigned char*);void (*bytes)(unsigned,unsigned char*);
+    void (*memory_make)(int,unsigned*);void (*memory_free)(int,const unsigned*);void (*memory_set)(unsigned,unsigned,const int*);
+    void (*memory_open)(unsigned,uint64_t,unsigned,int);void (*memory_texture)(unsigned,int,unsigned,int,int,unsigned,uint64_t);
+#endif
+    unsigned names[EH_SHARED_SLOTS],seen[EH_SHARED_SLOTS];int used[EH_SHARED_SLOTS]; /* used: a file descriptor plus one */
+}vk;
+enum{NATIVE_FENCE=0x3144,NATIVE_FENCE_FD=0x3145,EGL_END=0x3038,EGL_NAMES=0x3055,TEXTURE_2D=0x0DE1};
+static int vk_load(const char *name,void *field){
+    SDL_FunctionPointer f=p_SDL_GL_GetProcAddress(name);
+#ifdef __ANDROID__
+    if(!f){__eglMustCastToProperFunctionPointerType g=eglGetProcAddress(name);memcpy(&f,&g,sizeof(f));}
+#endif
+    memcpy(field,&f,sizeof(f));if(!f)fprintf(stderr,"OpenGL has no %s\n",name);
+    return f!=NULL;
+}
+/* With the window's context current. */
+static int vk_open(void){
+#ifdef __ANDROID__
+    vk.display=eglGetCurrentDisplay();const char *has=vk.display?eglQueryString(vk.display,EGL_NAMES):NULL; /* linked; not every phone finds them by name */
+#else
+    if(!vk_load("eglGetCurrentDisplay",&vk.current_display)||!vk_load("eglQueryString",&vk.query))return 0;
+    vk.display=vk.current_display();const char *has=vk.display?vk.query(vk.display,EGL_NAMES):NULL;
+#endif
+    if(!has||!strstr(has,"EGL_ANDROID_native_fence_sync")||!strstr(has,"EGL_KHR_wait_sync")){fprintf(stderr,"OpenGL cannot wait for Vulkan's fences here\n");return 0;}
+    if(!vk_load("eglCreateSyncKHR",&vk.sync_make)||!vk_load("eglWaitSyncKHR",&vk.sync_wait)||!vk_load("eglDestroySyncKHR",&vk.sync_free)||!vk_load("eglDupNativeFenceFDANDROID",&vk.sync_fd)||
+       !vk_load("glFlush",&vk.flush)||!vk_load("glFinish",&vk.finish)||!vk_load("glGetError",&vk.error)||!vk_load("glGenTextures",&vk.gen)||!vk_load("glDeleteTextures",&vk.drop)||!vk_load("glBindTexture",&vk.bind))return 0;
+#ifdef __ANDROID__
+    if(!strstr(has,"EGL_ANDROID_image_native_buffer")||!strstr(has,"EGL_ANDROID_get_native_client_buffer")){fprintf(stderr,"OpenGL ES cannot open hardware buffers here\n");return 0;}
+    return vk_load("eglGetNativeClientBufferANDROID",&vk.client_buffer)&&vk_load("eglCreateImageKHR",&vk.image_make)&&vk_load("eglDestroyImageKHR",&vk.image_free)&&vk_load("glEGLImageTargetTexture2DOES",&vk.image_open);
+#else
+    if(!vk_load("glGetString",&vk.text))return 0;
+    const char *gl=(const char*)vk.text(0x1F03/*GL_EXTENSIONS*/);
+    if(!gl||!strstr(gl,"GL_EXT_memory_object_fd")){fprintf(stderr,"OpenGL cannot open Vulkan's memory here\n");return 0;}
+    if(!vk_load("glGetUnsignedBytei_vEXT",&vk.bytes_i)||!vk_load("glGetUnsignedBytevEXT",&vk.bytes)||!vk_load("glCreateMemoryObjectsEXT",&vk.memory_make)||!vk_load("glDeleteMemoryObjectsEXT",&vk.memory_free)||
+       !vk_load("glMemoryObjectParameterivEXT",&vk.memory_set)||!vk_load("glImportMemoryFdEXT",&vk.memory_open)||!vk_load("glTexStorageMem2DEXT",&vk.memory_texture))return 0;
+    /* Two graphics cards, or two drivers, lay memory out differently. */
+    unsigned char card[16],driver[16],own_card[16]={0},own_driver[16]={0};if(!eh_vk_share_card(card,driver))return 0;
+    vk.bytes_i(0x9597/*GL_DEVICE_UUID_EXT*/,0,own_card);vk.bytes(0x9598/*GL_DRIVER_UUID_EXT*/,own_driver);
+    if(memcmp(card,own_card,16)||memcmp(driver,own_driver,16)){fprintf(stderr,"The window is drawn by another graphics card or driver than the game\n");return 0;}
+    return 1;
+#endif
+}
+/* The window waits, on the graphics card, until Vulkan has finished the picture. */
+static void vk_wait(int *fence){
+    if(!*fence)return;
+    int fd=*fence-1;*fence=0;const int from[]={NATIVE_FENCE_FD,fd,EGL_END};
+    void *sync=vk.sync_make(vk.display,NATIVE_FENCE,from);
+    if(!sync){struct pollfd p={fd,POLLIN,0};poll(&p,1,1000);close(fd);return;}
+    vk.sync_wait(vk.display,sync,0);vk.sync_free(vk.display,sync);
+}
+/* The window has given its drawing from this picture to the graphics card: Vulkan waits for it before reusing it. */
+static void vk_drawn(int slot){
+    if(vk.used[slot])close(vk.used[slot]-1);
+    vk.used[slot]=0;const int none[]={EGL_END};void *sync=vk.sync_make(vk.display,NATIVE_FENCE,none);vk.flush();
+    int fd=sync?vk.sync_fd(vk.display,sync):-1;if(sync)vk.sync_free(vk.display,sync);
+    if(fd<0)vk.finish();else vk.used[slot]=fd+1;
+}
+void eh_desktop_vulkan_idle(int slot){
+    if(!vk.used[slot])return;
+    struct pollfd p={vk.used[slot]-1,POLLIN,0};poll(&p,1,1000);close(p.fd);vk.used[slot]=0;
+}
+static unsigned vk_texture(const eh_shared_frame *frame){
+    int i=frame->slot;if(vk.names[i]&&vk.seen[i]==frame->generation)return vk.names[i];
+    if(vk.names[i])vk.drop(1,&vk.names[i]);
+    vk.names[i]=0;for(int n=0;n<8&&vk.error();n++){}
+    vk.gen(1,&vk.names[i]);vk.bind(TEXTURE_2D,vk.names[i]);
+#ifdef __ANDROID__
+    const int keep[]={0x30D2/*EGL_IMAGE_PRESERVED_KHR*/,1,EGL_END};void *buffer=vk.client_buffer(frame->image);
+    void *image=buffer?vk.image_make(vk.display,NULL,0x3140/*EGL_NATIVE_BUFFER_ANDROID*/,buffer,keep):NULL;
+    if(image){vk.image_open(TEXTURE_2D,image);vk.image_free(vk.display,image);} /* the texture keeps the buffer */
+    int opened=image!=NULL;
+#else
+    uint64_t bytes=0;int fd=eh_vk_share_memory(i,&bytes),opened=0;
+    if(fd>=0){
+        unsigned memory=0;const int yes=1;vk.memory_make(1,&memory);vk.memory_set(memory,0x9581/*GL_DEDICATED_MEMORY_OBJECT_EXT*/,&yes);
+        vk.memory_open(memory,bytes,0x9586/*GL_HANDLE_TYPE_OPAQUE_FD_EXT*/,fd); /* takes the descriptor */
+        vk.memory_texture(TEXTURE_2D,1,0x8058/*GL_RGBA8*/,(int)frame->width,(int)frame->height,memory,0);
+        vk.memory_free(1,&memory);opened=1; /* the texture keeps the memory */
+    }
+#endif
+    vk.bind(TEXTURE_2D,0);unsigned error=vk.error();
+    if(!opened||error){fprintf(stderr,"Vulkan's picture could not be opened by the window (OpenGL error 0x%x)\n",error);vk.drop(1,&vk.names[i]);vk.names[i]=0;return 0;}
+    vk.seen[i]=frame->generation;return vk.names[i];
+}
+static void vk_forget(int lost){
+    for(int i=0;i<EH_SHARED_SLOTS;i++){
+        if(vk.names[i]&&!lost)vk.drop(1,&vk.names[i]);
+        vk.names[i]=vk.seen[i]=0;if(vk.used[i])close(vk.used[i]-1);
+        vk.used[i]=0;
+    }
+}
+static void vk_unused(eh_shared_frame *frame){if(frame->fence)close(frame->fence-1);frame->fence=0;}
+#else
+void eh_desktop_vulkan_idle(int slot){(void)slot;}
+static void vk_wait(int *fence){(void)fence;}
+static void vk_drawn(int slot){(void)slot;}
+static unsigned vk_texture(const eh_shared_frame *frame){(void)frame;return 0;}
+static void vk_forget(int lost){(void)lost;}
+static void vk_unused(eh_shared_frame *frame){(void)frame;}
+#endif
+/* share_used: marks the end of the window's last drawing from each texture. */
+static void *share_used[EH_SHARED_SLOTS];static int present_ready,picture_scale,picture_filter;
+void eh_desktop_share_unused(eh_shared_frame *frame){vk_unused(frame);share_forget_mark(frame->ready);frame->ready=NULL;}
+void eh_desktop_share_reuse(int slot){share_wait(share_used[slot]);share_used[slot]=NULL;}
+void eh_desktop_share_drop(int slot,void **image){if(share_used[slot]){share_forget_mark(share_used[slot]);share_used[slot]=NULL;}share_image_free(image);}
+void eh_desktop_picture(int scale,int filter){picture_scale=scale;picture_filter=filter;}
+int eh_desktop_effects(void){return present_ready;}
+int eh_desktop_shared(void){return present_ready&&share_possible();}
+static void *present_proc(const char *name){SDL_FunctionPointer fn=p_SDL_GL_GetProcAddress(name);void *out=NULL;memcpy(&out,&fn,sizeof(out));return out;}
+/* Drawing something of ours makes SDL's context current. */
+static int present_context(void){return p_SDL_SetRenderDrawColor(renderer,0,0,0,255)&&p_SDL_RenderClear(renderer)&&p_SDL_FlushRenderer(renderer);}
+static void present_start(void){
+    const char *name=p_SDL_GetRendererName(renderer);int es=name&&!strcmp(name,"opengles2");
+    present_ready=0;if(!name||(!es&&strcmp(name,"opengl"))||!present_context())return;
+    present_ready=eh_present_open(present_proc,es);p_SDL_FlushRenderer(renderer);
+}
+static void present_stop(void){
+    if(renderer&&present_ready&&present_context()){share_forget_textures(0);vk_forget(0);eh_present_close();}
+    present_ready=0;sharing=0;
+}
+/* Android took the window's OpenGL context away: everything made in it is gone. */
+static void present_lost(void){
+    share_forget_textures(1);vk_forget(1);eh_present_forget();
+    if(texture){p_SDL_DestroyTexture(texture);}texture=NULL;texture_w=texture_h=0;
+    if(renderer)present_start();
+}
+int eh_desktop_shared_vulkan(void){
+#if !defined(_WIN32)&&!defined(__APPLE__)
+    if(!vk.tried){
+        vk.tried=1;
+        vk.ready=!getenv("EMUHALL_READ_FRAMES")&&eh_vk_can_share()&&present_ready&&present_context()&&vk_open();
+        core_current();
+    }
+    return vk.ready&&present_ready;
+#else
+    return 0;
+#endif
+}
+static int show_picture(const uint32_t *pixels,eh_shared_frame *shared,unsigned w,unsigned h,int integer,int smooth);
+int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,int smooth){return pixels?show_picture(pixels,NULL,w,h,integer,smooth):0;}
+int eh_desktop_video_shared(eh_shared_frame *frame,int integer){
+    int ok=show_picture(NULL,frame,frame->width,frame->height,integer,0);
+    eh_desktop_share_unused(frame); /* only set when nothing was drawn */
+    return ok;
+}
+/* The picture itself, by the graphics card's shaders (present.c). */
+static int draw_picture(const uint32_t *pixels,eh_shared_frame *shared,unsigned w,unsigned h){
+    if(!p_SDL_FlushRenderer(renderer))return 0;
+    eh_present_place at;at.left=(int)lroundf(picture.x);at.top=(int)lroundf(picture.y);at.width=(int)lroundf(picture.w);at.height=(int)lroundf(picture.h);
+    at.output_w=output_w;at.output_h=output_h;at.target=0;
+#if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
+    at.target=wl.active;
+#endif
+    unsigned name;
+    if(shared&&shared->vulkan){
+        /* Opened first: the fence is the picture's, and a picture that cannot be opened leaves it to be closed. */
+        name=vk_texture(shared);if(name)vk_wait(&shared->fence);
+    }else if(shared){share_wait(shared->ready);shared->ready=NULL;name=share_texture(shared);}else name=eh_present_upload(pixels,w,h);
+    int ok=name&&eh_present_draw(name,w,h,shared?shared->swap:1,&at,picture_scale,picture_filter);
+    if(shared&&shared->vulkan){if(ok)vk_drawn(shared->slot);}
+    else if(shared&&ok){share_forget_mark(share_used[shared->slot]);share_used[shared->slot]=eh_desktop_share_mark();}
+    return p_SDL_FlushRenderer(renderer)&&ok;
+}
+static int show_picture(const uint32_t *pixels,eh_shared_frame *shared,unsigned w,unsigned h,int integer,int smooth){
+    if(!renderer||!w||!h||w>4096||h>4096)return 0;
+    int shaders=shared||(present_ready&&(picture_filter||picture_scale>EH_SCALE_SMOOTH));
+    if(!shaders){
     if(w!=texture_w||h!=texture_h){if(texture)p_SDL_DestroyTexture(texture);texture=p_SDL_CreateTexture(renderer,SDL_PIXELFORMAT_XRGB8888,SDL_TEXTUREACCESS_STREAMING,(int)w,(int)h);texture_w=w;texture_h=h;}
     if(!texture||!p_SDL_UpdateTexture(texture,NULL,pixels,(int)w*4))return 0;
     p_SDL_SetTextureScaleMode(texture,smooth?SDL_SCALEMODE_LINEAR:SDL_SCALEMODE_NEAREST);
+    }
 #if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
     /* A launcher that went away is not a fault: the next poll reports it as a close, and the game saves as on any exit. */
     if(wl.active){if(!wl_begin()){core_current();return 1;}}else
@@ -1347,14 +1774,15 @@ int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,in
         /* Buttons in the top half bound the picture from above, the rest from below. */
         float gap=fminf((float)output_w,(float)output_h)/60.0f,top=0,bottom=py-pr*1.16f,half=output_h*0.5f;
         for(unsigned k=0;k<n+TOUCH_ACTIONS;k++){const touch_key *key=k<n?&keys[k]:&actions[k-n];
-            if(k>=n+4&&!touch_shortcuts)continue;
+            if((k>=n+4&&!touch_shortcuts)||key->w<=0)continue;
             if(key->y+key->h/2<half)top=fmaxf(top,key->y+key->h+gap);else bottom=fminf(bottom,key->y);}
         bottom-=gap;if(bottom-top>=output_h*0.4f){area_y=top;area_h=bottom-top;}
     }
-    float scale=fminf((float)output_w/w,area_h/h);if(integer&&scale>=1)scale=floorf(scale);
-    picture.w=w*scale;picture.h=h*scale;picture.x=(output_w-picture.w)/2;picture.y=area_y+(area_h-picture.h)/2;
+    /* The console's own shape, as on Windows: a PS2's 640x448 or a SNES's 256x224 filled a 4:3 television. */
+    extern float eh_picture_aspect(void);int fit_w=0,fit_h=0;eh_picture_fit((unsigned)output_w,(unsigned)area_h,w,h,eh_picture_aspect(),integer,&fit_w,&fit_h);
+    picture.w=(float)fit_w;picture.h=(float)fit_h;picture.x=(output_w-picture.w)/2;picture.y=area_y+(area_h-picture.h)/2;
     extern int eh_bezel_style(void);int bezel=eh_bezel_style();
-    int ok=p_SDL_SetRenderDrawColor(renderer,bezel==2?22:0,bezel==1?17:0,bezel?30:0,255)&&p_SDL_RenderClear(renderer)&&p_SDL_RenderTexture(renderer,texture,NULL,&picture);
+    int ok=p_SDL_SetRenderDrawColor(renderer,bezel==2?22:0,bezel==1?17:0,bezel?30:0,255)&&p_SDL_RenderClear(renderer)&&(shaders?draw_picture(pixels,shared,w,h):p_SDL_RenderTexture(renderer,texture,NULL,&picture));
     if(bezel){SDL_FRect left={picture.x-4,picture.y,2,picture.h},right={picture.x+picture.w+2,picture.y,2,picture.h};p_SDL_SetRenderDrawColor(renderer,bezel==2?135:30,bezel==2?50:100,190,255);if(picture.x>=6){p_SDL_RenderFillRect(renderer,&left);p_SDL_RenderFillRect(renderer,&right);}}
     extern long eh_pause_hint_left_ms(void);
     /* While a RetroAchievements card is up, the hint is a line on it; once it has been, it does not come back as a
@@ -1365,7 +1793,12 @@ int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,in
     hint_last=hint_left>0?hint_left:-1;
     draw_touch_controls();
 #ifdef __ANDROID__
-    extern int eh_fps_overlay(void);int measured=eh_fps_overlay();if(measured>=0){char label[40];snprintf(label,sizeof(label),"%.1f FPS",measured/1000.0);SDL_FRect card={(float)output_w-112,16,96,28};p_SDL_SetRenderDrawColor(renderer,8,18,32,255);p_SDL_RenderFillRect(renderer,&card);p_SDL_SetRenderDrawColor(renderer,225,241,255,255);p_SDL_RenderDebugText(renderer,card.x+8,card.y+9,label);}
+    extern int eh_fps_overlay(void);int measured=eh_fps_overlay();if(measured>=0){
+        /* Sized to the screen like the other cards, below the buttons in that corner. */
+        char label[40];snprintf(label,sizeof(label),"%.1f FPS",measured/1000.0);float u=card_unit(),cap=7*u,wide=text_width(label,cap)+12*u;
+        SDL_FRect card={(float)output_w-8*u-wide,cards_top(u,output_w-8*u-wide,(float)output_w),wide,cap+8*u};
+        p_SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+        fill_rounded(card,4*u,(SDL_FColor){8/255.0f,18/255.0f,32/255.0f,1});draw_text(label,card.x+6*u,card.y+4*u,cap,225,241,255,1);}
     draw_indicators();
     if(draw_achievement_notice(hint_left>0?pause_hint_line():NULL)&&hint_left>0)hint_merged=1;
     else if(hint_left>0&&!hint_merged)draw_pause_hint(hint_left);
@@ -1381,21 +1814,13 @@ int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,in
     core_current();
     return ok;
 }
-void eh_desktop_audio(const int16_t *samples,size_t frames,int volume,int mute,unsigned speed){
-    if(!audio||!samples||frames>1024*1024)return;
-    // Bound queued input to 100 ms. A stalled device must not grow memory forever.
-    p_SDL_SetAudioStreamFrequencyRatio(audio,speed/100.0f);
-    int queued=p_SDL_GetAudioStreamQueued(audio);if(queued>(int)(source_rate*4*speed/100/10)){p_SDL_ClearAudioStream(audio);}
-    if(mute)return;
-    if(volume>=100){p_SDL_PutAudioStreamData(audio,samples,(int)frames*4);return;}
-    int16_t block[2048];size_t offset=0;
-    while(offset<frames){size_t count=frames-offset;if(count>1024)count=1024;for(size_t i=0;i<count*2;i++)block[i]=eh_audio_scale(samples[offset*2+i],volume);p_SDL_PutAudioStreamData(audio,block,(int)count*4);offset+=count;}
-}
+/* What waits to be heard is dropped: the game goes back in time, or goes on from there. */
+void eh_desktop_audio_flush(void){if(audio){p_SDL_ClearAudioStream(audio);sound_restart();}}
 /* The engine changed its audio rate while running (SET_SYSTEM_AV_INFO): SDL resamples from the new rate. */
 void eh_desktop_audio_rate(double rate){
     if(!(rate>=8000&&rate<=192000))return;
     source_rate=(unsigned)rate;
-    if(audio){SDL_AudioSpec spec;memset(&spec,0,sizeof(spec));spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=(int)rate;p_SDL_SetAudioStreamFormat(audio,&spec,NULL);}
+    if(audio){SDL_AudioSpec spec;memset(&spec,0,sizeof(spec));spec.format=SDL_AUDIO_S16;spec.channels=2;spec.freq=(int)rate;p_SDL_SetAudioStreamFormat(audio,&spec,NULL);eh_stretch_rate(source_rate);sound_restart();}
 }
 #ifdef __ANDROID__
 /* The pause menu is the launcher's: the player's task steps behind it and comes back on resume (PlayerActivity). */
@@ -1407,6 +1832,20 @@ static void android_activity_call(const char *method){
     JNIEnv *env=(JNIEnv*)get_env();jobject activity=(jobject)get_activity();if(!env||!activity)return;
     jclass type=(*env)->GetObjectClass(env,activity);jmethodID call=(*env)->GetMethodID(env,type,method,"()V");
     if(call)(*env)->CallVoidMethod(env,activity,call);
+    if((*env)->ExceptionCheck(env))(*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,activity);
+}
+/* The screen's refresh rate follows the game's (PlayerActivity.emuhallFrameRate): asked once a rate. */
+void eh_desktop_frame_rate(double fps){
+    static double asked;
+    if(!window||!library||!(fps>=20&&fps<=130)||fabs(fps-asked)<0.01)return;
+    asked=fps;
+    void *(SDLCALL *get_env)(void)=NULL;void *(SDLCALL *get_activity)(void)=NULL;
+    void *e=symbol(library,"SDL_GetAndroidJNIEnv"),*a=symbol(library,"SDL_GetAndroidActivity");memcpy(&get_env,&e,sizeof(e));memcpy(&get_activity,&a,sizeof(a));
+    if(!get_env||!get_activity)return;
+    JNIEnv *env=(JNIEnv*)get_env();jobject activity=(jobject)get_activity();if(!env||!activity)return;
+    jclass type=(*env)->GetObjectClass(env,activity);jmethodID call=(*env)->GetMethodID(env,type,"emuhallFrameRate","(F)V");
+    if(call)(*env)->CallVoidMethod(env,activity,call,(jdouble)fps); /* a float argument travels as a double */
     if((*env)->ExceptionCheck(env))(*env)->ExceptionClear(env);
     (*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,activity);
 }
@@ -1426,7 +1865,10 @@ void eh_desktop_orientation(const char *mode){
     if(text)(*env)->DeleteLocalRef(env,text);(*env)->DeleteLocalRef(env,type);(*env)->DeleteLocalRef(env,activity);
 }
 #endif
-void eh_desktop_pause(int paused){if(audio){p_SDL_ClearAudioStream(audio);if(paused)p_SDL_PauseAudioStreamDevice(audio);else p_SDL_ResumeAudioStreamDevice(audio);}
+#ifndef __ANDROID__
+void eh_desktop_frame_rate(double fps){(void)fps;}
+#endif
+void eh_desktop_pause(int paused){if(audio){p_SDL_ClearAudioStream(audio);sound_restart();if(paused)p_SDL_PauseAudioStreamDevice(audio);else p_SDL_ResumeAudioStreamDevice(audio);}
 #ifdef __ANDROID__
     menu_handoff=paused;if(window&&library)android_activity_call(paused?"emuhallToBack":"emuhallToFront");return;
 #endif
@@ -1439,9 +1881,6 @@ void eh_desktop_pause(int paused){if(audio){p_SDL_ClearAudioStream(audio);if(pau
 /* Android allows one window, and SDL's renderer owns its context. The engine gets its own OpenGL ES 3 context on a
    small off-screen surface instead (it only ever draws into the player's framebuffer object). SDL tracks which context
    is current; it is told "none" before ours is bound, so its renderer binds its own again when it next draws. */
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-static EGLDisplay egl_display=EGL_NO_DISPLAY;static EGLSurface egl_surface=EGL_NO_SURFACE;static EGLContext egl_context=EGL_NO_CONTEXT;static void *gles_library;
 static void android_core_current(void){if(egl_context==EGL_NO_CONTEXT||eglGetCurrentContext()==egl_context)return;if(library)p_SDL_GL_MakeCurrent(NULL,NULL);eglMakeCurrent(egl_display,egl_surface,egl_surface,egl_context);}
 int eh_desktop_gl_create(int core,unsigned major,unsigned minor){
     (void)core;
@@ -1495,6 +1934,7 @@ void eh_desktop_close(void){
     if(progress_texture){p_SDL_DestroyTexture(progress_texture);}progress_texture=NULL;
     for(int i=0;i<EH_RA_MAX_CHALLENGES;i++){if(challenge_textures[i])p_SDL_DestroyTexture(challenge_textures[i]);challenge_textures[i]=NULL;}
     if(renderer)text_cache_clear();
+    present_stop();
 #if !defined(_WIN32)&&!defined(__APPLE__)&&!defined(__ANDROID__)
     wl_close();
 #endif
@@ -1528,5 +1968,5 @@ void eh_desktop_shader_close(void){if(shader_context)p_SDL_GL_DestroyContext(sha
 int eh_desktop_smoke(void){
     if(!eh_desktop_open(48000,1)){eh_desktop_close();return 0;}
     uint32_t pixels[16];for(int i=0;i<16;i++)pixels[i]=(i%2)?0x289eff:0x102844;
-    int ok=eh_desktop_video(pixels,4,4,1,0);int16_t samples[128]={0};eh_desktop_audio(samples,64,100,0,100);eh_desktop_close();return ok;
+    int ok=eh_desktop_video(pixels,4,4,1,0);int16_t samples[128]={0};eh_desktop_audio(samples,64,100,0);eh_desktop_audio_frame(0,100);eh_desktop_close();return ok;
 }

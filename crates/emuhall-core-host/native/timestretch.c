@@ -8,18 +8,25 @@
 #include <math.h>
 #include <string.h>
 
-#define SEQ 1920     /* window, 40 ms at 48 kHz */
-#define OVERLAP 384  /* cross-fade, 8 ms */
-#define SEEK 720     /* search range, 15 ms */
+#define MAX_RATE 192000
+static unsigned SEQ=1920;     /* window, 40 ms at 48 kHz */
+static unsigned OVERLAP=384;  /* cross-fade, 8 ms */
+static unsigned SEEK=720;     /* search range, 15 ms */
 #define CAPACITY 16384
 
 static float input[CAPACITY][2];static unsigned count;
-static float tail[OVERLAP][2];static int have_tail,active;
+static float tail[MAX_RATE/1000*8][2];static int have_tail,active;
 static double advance; /* fractional input still to skip */
 
 static int16_t clamp16(float v){return v>32767.0f?32767:v<-32768.0f?-32768:(int16_t)v;}
 
 void eh_stretch_reset(void){count=0;have_tail=0;active=0;advance=0;}
+int eh_stretch_idle(void){return !active;}
+void eh_stretch_rate(unsigned rate){
+    if(rate<8000)rate=8000;
+    if(rate>MAX_RATE)rate=MAX_RATE;
+    eh_stretch_reset();SEQ=rate/25;OVERLAP=rate/125;SEEK=rate*3/200;
+}
 
 /* The offset in [0,SEEK) whose first OVERLAP samples best match the previous window's end (normalised correlation of
    the mono sums). A coarse pass every 4 samples, then the neighbourhood of the best. */

@@ -301,3 +301,60 @@ pub fn run(args: Vec<String>) -> i32 {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use emuhall_player_runtime::input::Pad;
+    extern "C" {
+        fn eh_pad_rewind(on: std::ffi::c_int);
+        fn eh_pad_fast(on: std::ffi::c_int);
+        fn eh_pad_combos(key: *const std::ffi::c_char, pad: *mut Pad) -> u32;
+    }
+    const SELECT: u32 = 1 << 2;
+    const L2: u32 = 1 << 12;
+    const R2: u32 = 1 << 13;
+    const A: u32 = 1 << 8;
+    const BACK: u32 = 8;
+    const FAST: u32 = 16;
+    /// What the game gets of these buttons, and the gesture seen.
+    fn press(key: &std::ffi::CStr, buttons: u32) -> (u32, u32) {
+        let trigger = |b| if buttons & b != 0 { 30000 } else { 0 };
+        let mut pad = Pad { buttons, lx: 0, ly: 0, rx: 0, ry: 0, lt: trigger(L2), rt: trigger(R2), guide: 0 };
+        let seen = unsafe { eh_pad_combos(key.as_ptr(), &mut pad) };
+        assert_eq!((pad.lt != 0, pad.rt != 0), (pad.buttons & L2 != 0, pad.buttons & R2 != 0));
+        (pad.buttons, seen)
+    }
+    #[test]
+    fn select_with_l2_and_with_r2_never_reach_the_game() {
+        let (one, two) = (c"one", c"two");
+        unsafe {
+            eh_pad_rewind(1);
+            eh_pad_fast(1);
+        }
+        assert_eq!(press(one, R2 | A), (R2 | A, 0), "R2 alone is the game's");
+        assert_eq!(press(one, 0), (0, 0));
+        assert_eq!(press(one, SELECT), (SELECT, 0));
+        assert_eq!(press(one, SELECT | R2 | A), (A, FAST));
+        assert_eq!(press(two, SELECT), (SELECT, 0), "another controller is not held");
+        assert_eq!(press(one, R2), (0, 0), "Select let go first");
+        assert_eq!(press(one, SELECT | R2), (0, FAST), "and pressed again");
+        // From one to the other without letting Select go, there and back.
+        assert_eq!(press(one, SELECT), (0, 0));
+        assert_eq!(press(one, SELECT | L2), (0, BACK));
+        assert_eq!(press(one, SELECT | L2 | R2), (0, BACK), "all three: rewind");
+        assert_eq!(press(one, SELECT | R2), (0, FAST));
+        assert_eq!(press(one, SELECT), (0, 0));
+        assert_eq!(press(one, 0), (0, 0));
+        assert_eq!(press(one, SELECT | L2), (0, BACK));
+        assert_eq!(press(one, 0), (0, 0));
+        assert_eq!(press(one, SELECT), (SELECT, 0), "all up: the buttons are the game's again");
+        // A game that cannot rewind keeps Select + L2; without fast forward (online play) it keeps Select + R2.
+        unsafe {
+            eh_pad_rewind(2);
+            eh_pad_fast(0);
+        }
+        assert_eq!(press(one, 0), (0, 0));
+        assert_eq!(press(one, SELECT | L2), (SELECT | L2, BACK));
+        assert_eq!(press(one, SELECT | R2), (SELECT | R2, 0));
+    }
+}

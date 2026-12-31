@@ -2,12 +2,13 @@
 use emuhall_player_runtime::{
     input::{Pad, Profile},
     snapshots::{self, Identity},
-    timeline::{Snapshot, Timeline},
+    rewind::{Cost, Pace, Room},
+    timeline::{words_for, Moment, Timeline},
 };
 use std::{
-    ffi::{c_char, CStr},
+    ffi::{c_char, c_void, CStr},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex, MutexGuard, OnceLock},
 };
 
 static IDENTITY: OnceLock<Identity> = OnceLock::new();
@@ -30,10 +31,6 @@ fn same_source() -> &'static [String] {
     })
 }
 static PROFILES: Mutex<Vec<Profile>> = Mutex::new(Vec::new());
-static HISTORY: OnceLock<Mutex<Timeline>> = OnceLock::new();
-fn history() -> &'static Mutex<Timeline> {
-    HISTORY.get_or_init(|| Mutex::new(Timeline::new(64 * 1024 * 1024)))
-}
 pub fn initialize(core: &Path, content: &Path, save: &Path) -> anyhow::Result<()> {
     let identity = match std::env::var("EMUHALL_STATE_IDENTITY") {
         Ok(json) => serde_json::from_str::<Identity>(&json)?,
@@ -285,71 +282,189 @@ unsafe extern "C" fn eh_controller_route(
         }
     }
 }
+/// The rewind history and the thread that packs it. The game's thread only fills a buffer and hands it over, so keeping
+/// a moment costs it the engine's own save and nothing else.
+#[derive(Default)]
+struct Recorder {
+    timeline: Option<Timeline>, // None while the packing thread has it
+    pending: Option<Moment>,
+    spare: Vec<u64>,
+    started: bool,
+    pace: Pace,
+    room: Room,
+}
+const HISTORY_BYTES: usize = 64 * 1024 * 1024;
+/// A minute at 60 frames a second.
+const HISTORY_FRAMES: u64 = 3600;
+static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+static RECORDER_CHANGED: Condvar = Condvar::new();
+fn recorder() -> MutexGuard<'static, Option<Recorder>> {
+    let mut guard = RECORDER.lock().unwrap();
+    guard.get_or_insert_with(|| Recorder {
+        timeline: Some(Timeline::new(HISTORY_BYTES, HISTORY_FRAMES)),
+        ..Default::default()
+    });
+    guard
+}
+/// The history, once the packing thread is done with the last moment.
+fn history<T>(with: impl FnOnce(&mut Timeline) -> T) -> T {
+    let mut guard = RECORDER_CHANGED
+        .wait_while(recorder(), |r| {
+            r.as_ref()
+                .is_some_and(|r| r.timeline.is_none() || r.pending.is_some())
+        })
+        .unwrap();
+    with(guard.as_mut().unwrap().timeline.as_mut().unwrap())
+}
+fn pack_moments() {
+    loop {
+        let mut guard = RECORDER_CHANGED
+            .wait_while(recorder(), |r| {
+                r.as_ref().is_some_and(|r| r.pending.is_none())
+            })
+            .unwrap();
+        let r = guard.as_mut().unwrap();
+        let (Some(moment), Some(mut timeline)) = (r.pending.take(), r.timeline.take()) else {
+            continue;
+        };
+        drop(guard);
+        let spare = timeline.push(moment);
+        let mut guard = recorder();
+        let r = guard.as_mut().unwrap();
+        r.timeline = Some(timeline);
+        r.spare = spare;
+        drop(guard);
+        RECORDER_CHANGED.notify_all();
+    }
+}
+/// Room for the next moment, or null when it does not fit in the history (`*fits` is then 0) or the last one is still
+/// being packed (this moment is skipped). The buffer stays valid until the next call into the history.
 #[no_mangle]
-unsafe extern "C" fn eh_history_push(
-    bytes: *const u8,
-    len: usize,
-    pixels: *const u32,
-    w: u32,
-    h: u32,
+unsafe extern "C" fn eh_history_buffer(
+    bytes: usize,
+    budget: usize,
+    fps: f64,
+    fits: *mut i32,
+) -> *mut c_void {
+    let mut guard = recorder();
+    let r = guard.as_mut().unwrap();
+    let Some(timeline) = r.timeline.as_mut().filter(|_| r.pending.is_none()) else {
+        *fits = 1;
+        return std::ptr::null_mut();
+    };
+    timeline.set_budget(budget);
+    timeline.set_max_age(r.pace.reach(fps), r.pace.least(fps));
+    r.room = timeline.room();
+    *fits = timeline.fits(bytes) as i32;
+    if *fits == 0 {
+        return std::ptr::null_mut();
+    }
+    if r.spare.is_empty() {
+        r.spare = vec![0; words_for(bytes)];
+    } else {
+        r.spare.resize(words_for(bytes), 0);
+    }
+    r.spare.as_mut_ptr().cast()
+}
+/// Keeps what was written into the buffer: `state` bytes of the engine's and `total` with what follows them.
+#[no_mangle]
+extern "C" fn eh_history_commit(state: usize, total: usize, frame: u64) {
+    let mut guard = recorder();
+    let r = guard.as_mut().unwrap();
+    let words = std::mem::take(&mut r.spare);
+    if state == 0 || state > total || words.len() < words_for(total) {
+        return;
+    }
+    let moment = Moment {
+        words,
+        state_len: state,
+        total_len: total,
+        frame,
+    };
+    if !r.started {
+        r.started = std::thread::Builder::new()
+            .name("rewind".into())
+            .spawn(pack_moments)
+            .is_ok();
+    }
+    if r.started {
+        r.pending = Some(moment);
+        drop(guard);
+        RECORDER_CHANGED.notify_all();
+    } else if let Some(timeline) = r.timeline.as_mut() {
+        r.spare = timeline.push(moment);
+    }
+}
+/// What keeping the last moment cost: in all, the most inside one frame, and the game's own work on that frame. Returns
+/// how many frames to wait for the next one, or 0 when the game stops for too long at each; `*reach` gets the seconds the history now reaches back, when that changed.
+#[no_mangle]
+unsafe extern "C" fn eh_history_cost(
+    total_ms: f64,
+    hold_ms: f64,
+    run_ms: f64,
+    frame_ms: f64,
+    timed: i32,
+    reach: *mut u32,
 ) -> i32 {
-    if bytes.is_null()
-        || pixels.is_null()
-        || len == 0
-        || len > 32 * 1024 * 1024
-        || w == 0
-        || h == 0
-        || w > 2048
-        || h > 2048
-    {
+    let mut guard = recorder();
+    let r = guard.as_mut().unwrap();
+    let cost = Cost {
+        total_ms,
+        hold_ms,
+        run_ms,
+        frame_ms,
+        timed: timed != 0,
+    };
+    if r.pace.note(cost, r.room) {
+        *reach = r.pace.reach_s();
+    }
+    if r.pace.hopeless() {
+        // Turning rewind on again measures anew.
+        r.pace = Pace::default();
         return 0;
     }
-    history().lock().unwrap().push(Snapshot {
-        state: std::slice::from_raw_parts(bytes, len).to_vec(),
-        pixels: std::slice::from_raw_parts(pixels, (w * h) as usize).to_vec(),
-        width: w,
-        height: h,
-    }) as i32
+    r.pace.gap() as i32
 }
+/// Forgets everything and gives the memory back.
 #[no_mangle]
 extern "C" fn eh_history_clear() {
-    history().lock().unwrap().clear();
+    history(|t| t.clear());
+    recorder().as_mut().unwrap().spare = Vec::new();
 }
 #[no_mangle]
 extern "C" fn eh_history_size() -> usize {
-    history().lock().unwrap().count()
+    history(|t| t.count())
 }
-// Two-stage pop keeps ownership in Rust until the C bridge has allocated enough space.
-static PENDING: Mutex<Option<Snapshot>> = Mutex::new(None);
+/// Frames between the oldest moment kept and the newest.
 #[no_mangle]
-extern "C" fn eh_history_back() -> usize {
-    let item = history().lock().unwrap().back();
-    let len = item.as_ref().map_or(0, |s| s.state.len());
-    *PENDING.lock().unwrap() = item;
-    len
+extern "C" fn eh_history_span() -> u64 {
+    history(|t| t.span())
 }
+/// The frame of the moment before the newest; 0 when there is none.
 #[no_mangle]
-unsafe extern "C" fn eh_history_copy(
-    bytes: *mut u8,
-    len: usize,
-    pixels: *mut u32,
-    w: *mut u32,
-    h: *mut u32,
-) -> i32 {
-    if bytes.is_null() || pixels.is_null() || w.is_null() || h.is_null() {
-        return 0;
-    }
-    let Some(item) = PENDING.lock().unwrap().take() else {
-        return 0;
-    };
-    if len != item.state.len() {
-        return 0;
-    }
-    std::ptr::copy_nonoverlapping(item.state.as_ptr(), bytes, len);
-    std::ptr::copy_nonoverlapping(item.pixels.as_ptr(), pixels, item.pixels.len());
-    *w = item.width;
-    *h = item.height;
-    1
+unsafe extern "C" fn eh_history_before(frame: *mut u64) -> i32 {
+    history(|t| t.before()).map(|f| *frame = f).is_some() as i32
+}
+/// Drops the newest moment for the one before it; 0 at the beginning of the history.
+#[no_mangle]
+extern "C" fn eh_history_step() -> i32 {
+    history(|t| t.step_back()) as i32
+}
+/// The newest moment, valid until the next call into the history; null when there is none.
+#[no_mangle]
+unsafe extern "C" fn eh_history_newest(
+    state: *mut usize,
+    total: *mut usize,
+    frame: *mut u64,
+) -> *const c_void {
+    history(|t| {
+        t.newest().map_or(std::ptr::null(), |m| {
+            *state = m.state_len;
+            *total = m.total_len;
+            *frame = m.frame;
+            m.words.as_ptr().cast()
+        })
+    })
 }
 
 #[no_mangle]

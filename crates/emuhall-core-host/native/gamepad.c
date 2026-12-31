@@ -223,7 +223,38 @@ static void list_devices(void){
 void eh_pad_probe(void){if(sdl_ready)for(int i=0;i<8;i++){p_SDL_PumpEvents();refresh_pads();p_SDL_Delay(25);}list_devices();}
 void eh_pad_list(void){if(sdl_ready){p_SDL_PumpEvents();refresh_pads();}list_devices();}
 void eh_pad_refresh(void){if(sdl_ready)refresh_pads();}
-static void route(const char *key,unsigned automatic,eh_pad value,int *used){gestures|=value.guide?1u:0u;
+/* Select + L2 held rewinds the game while rewind is on (eh_pad_rewind); Select + R2 held runs it fast (eh_pad_fast). From
+   the moment both of a pair are down until both are up, neither button reaches the game: letting go of one first must not
+   press the other in it. Select may stay down from one pair to the other. */
+typedef struct{char pad[64];int held;} combo_pad;
+static int rewind_combo,fast_combo;static combo_pad rewind_pads[MAX_PADS+8],fast_pads[MAX_PADS+8];
+void eh_pad_rewind(int on){rewind_combo=on;if(!on)memset(rewind_pads,0,sizeof(rewind_pads));}
+void eh_pad_fast(int on){fast_combo=on;if(!on)memset(fast_pads,0,sizeof(fast_pads));}
+/* 0: not in this pair, 1: a button of it is still down, 2: both are. */
+static int combo_state(combo_pad *of,const char *key,uint32_t down,uint32_t both){
+    int mine=-1,empty=-1;
+    for(int i=0;i<MAX_PADS+8;i++){
+        if(!of[i].held){if(empty<0)empty=i;}
+        else if(!strncmp(of[i].pad,key,sizeof(of[i].pad)-1))mine=i;
+    }
+    if(mine<0){
+        if(down!=both||empty<0)return 0;
+        mine=empty;snprintf(of[mine].pad,sizeof(of[mine].pad),"%s",key);of[mine].held=1;
+    }
+    if(!down){of[mine].held=0;return 0;}
+    return down==both?2:1;
+}
+unsigned eh_pad_combos(const char *key,eh_pad *value){
+    const uint32_t back=(1u<<EH_SELECT)|(1u<<EH_L2),fast=(1u<<EH_SELECT)|(1u<<EH_R2),down=value->buttons;unsigned seen=0;
+    int state=rewind_combo?combo_state(rewind_pads,key,down&back,back):0;
+    if(state==2)seen|=8u;
+    if(state&&rewind_combo!=2){value->buttons&=~back;value->lt=0;}
+    state=fast_combo?combo_state(fast_pads,key,down&fast,fast):0;
+    if(state==2&&!seen)seen|=16u; /* all three down: rewind */
+    if(state){value->buttons&=~fast;value->rt=0;}
+    return seen;
+}
+static void route(const char *key,unsigned automatic,eh_pad value,int *used){gestures|=value.guide?1u:0u;gestures|=eh_pad_combos(key,&value);
     if((value.buttons&0xffffu)==(1u<<EH_SELECT))gestures|=4u; /* Select alone: held, it opens the menu (host.c). */int port=eh_controller_route(key,automatic,&value);if(port>=0&&port<4&&!used[port]){ports[port]=value;used[port]=1;}}
 void eh_pad_read_port(unsigned port,eh_pad *out){if(port<4)*out=ports[port];else memset(out,0,sizeof(*out));}
 void eh_pad_read(eh_pad *out){

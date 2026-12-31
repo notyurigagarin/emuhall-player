@@ -13,7 +13,15 @@ int eh_vk_read(unsigned width,unsigned height,uint32_t *out,unsigned *out_w,unsi
 /* Shows frames in a swap chain on the game window instead (window: HWND on Windows). */
 int eh_vk_present_attach(void *window);
 /* overlay (may be null): opaque or fully transparent BGRA pixels the size of the shown picture, drawn over it. */
-int eh_vk_present(unsigned frame_w,unsigned frame_h,int smooth,int integer_scale,const uint32_t *overlay,unsigned overlay_w,unsigned overlay_h,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h);
+void eh_vk_hold(int on); /* while on, eh_vk_present keeps the frame for captures without showing it (the FPS limiter) */
+int eh_vk_present(unsigned frame_w,unsigned frame_h,float aspect,int scale,int integer_scale,const uint32_t *overlay,unsigned overlay_w,unsigned overlay_h,int overlay_changed,int *view_x,int *view_y,int *view_w,int *view_h);
+/* Linux and Android: the frame just handed over, copied on the graphics card into a picture the window's OpenGL renderer
+   can draw (present.h): 1, 0 (nothing new) or -1 (read frames back instead). eh_vk_capture then fetches that picture. */
+#include "present.h"
+int eh_vk_can_share(void);
+int eh_vk_share(unsigned width,unsigned height,eh_shared_frame *out);
+int eh_vk_share_memory(int slot,uint64_t *bytes); /* Linux: a new file descriptor for the slot's memory, or -1 */
+int eh_vk_share_card(unsigned char card[16],unsigned char driver[16]); /* Linux: which card and driver, for OpenGL to compare */
 int eh_vk_capture(uint32_t *out,unsigned *out_w,unsigned *out_h);
 int eh_vk_lost(void);                /* 1 once the driver lost the device or stopped finishing work */
 void eh_vk_destroy(void);

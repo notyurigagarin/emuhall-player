@@ -1,6 +1,7 @@
 /* Hardware (OpenGL) rendering for engines that draw with the graphics card (PS2 with LRPS2, later N64, GameCube...).
    The engine renders into a framebuffer object in a context on a hidden window; each finished frame is read back into
-   the player's ordinary frame buffer, so presentation, pacing, the pause-menu picture and screenshots stay exactly
+   the player's ordinary frame buffer (eh_gl_read), or, on Linux and Android, copied into a texture the window's renderer
+   draws itself (eh_gl_share) and read back only when its pixels are wanted. Read back, presentation, pacing, the pause-menu picture and screenshots stay exactly
    as they are for every other engine. Reading back costs a copy per frame; it can become asynchronous later. */
 #include "glhost.h"
 #include <stdio.h>
@@ -149,7 +150,15 @@ int eh_gl_create(int core_profile,unsigned major,unsigned minor){
     return 1;
 }
 
+#ifndef _WIN32
+static GLuint share_texture[EH_SHARED_SLOTS],share_buffer;static unsigned share_w[EH_SHARED_SLOTS],share_h[EH_SHARED_SLOTS],share_generation[EH_SHARED_SLOTS],share_made;static void *share_image[EH_SHARED_SLOTS];static int share_next,share_last=-1;
+static PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer;static GLboolean (APIENTRY *p_glIsEnabled)(GLenum);static void (APIENTRY *p_glEnable)(GLenum);static void (APIENTRY *p_glDisable)(GLenum);
+#endif
 static void release_framebuffers(void){
+#ifndef _WIN32
+    for(int i=0;i<EH_SHARED_SLOTS;i++){eh_desktop_share_drop(i,&share_image[i]);if(share_texture[i])glDeleteTextures(1,&share_texture[i]);share_texture[i]=0;share_w[i]=share_h[i]=0;}
+    if(share_buffer)p_glDeleteFramebuffers(1,&share_buffer);share_buffer=0;share_last=-1;share_next=0;
+#endif
     if(fbo)p_glDeleteFramebuffers(1,&fbo);
     if(depth)glDeleteTextures(1,&depth);
     if(color)glDeleteTextures(1,&color);
@@ -258,6 +267,68 @@ int eh_gl_read(unsigned width,unsigned height,int bottom_left,uint32_t *out,unsi
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER,read_fbo);
     return delivered;
 }
+
+#ifndef _WIN32
+/* The frame just drawn, copied into one of three textures the window's renderer reads (desktop.c): the engine can go on
+   drawing into its own picture while the last one is still being shown. The copy turns bottom-left pictures the right
+   way up. No pixel passes through the CPU, and the frame is shown in the same turn instead of one or two later. */
+int eh_gl_share(unsigned width,unsigned height,int bottom_left,eh_shared_frame *out){
+    if(!gl_context||!fbo||!width||!height||width>fbo_w||height>fbo_h)return 0;
+    if(!p_glBlitFramebuffer){LOADGL(glIsEnabled);LOADGL(glEnable);LOADGL(glDisable);LOADGL(glBlitFramebuffer);}
+    int slot=share_next;
+    GLint read_fbo=0,draw_fbo=0,read_buffer=0,texture=0,unpack=0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read_fbo);glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw_fbo);
+    if(!share_buffer)p_glGenFramebuffers(1,&share_buffer);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER,share_buffer);
+    if(!share_texture[slot]||share_w[slot]!=width||share_h[slot]!=height){
+        eh_desktop_share_drop(slot,&share_image[slot]);if(share_texture[slot])glDeleteTextures(1,&share_texture[slot]);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpack);
+        glGenTextures(1,&share_texture[slot]);p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);glBindTexture(GL_TEXTURE_2D,share_texture[slot]);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,(GLsizei)width,(GLsizei)height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glBindTexture(GL_TEXTURE_2D,(GLuint)texture);p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER,(GLuint)unpack);
+        share_w[slot]=width;share_h[slot]=height;share_generation[slot]=++share_made;
+        if(!eh_desktop_share_export(share_texture[slot],&share_image[slot]))share_w[slot]=0;
+    }
+    p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,share_texture[slot],0);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER,fbo);glGetIntegerv(GL_READ_BUFFER,&read_buffer);glReadBuffer(GL_COLOR_ATTACHMENT0);
+    int ok=share_w[slot]&&p_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+    if(ok){
+        eh_desktop_share_reuse(slot); /* the window may still be drawing from it */
+        GLboolean scissor=p_glIsEnabled(GL_SCISSOR_TEST);if(scissor)p_glDisable(GL_SCISSOR_TEST);
+        GLint w=(GLint)width,h=(GLint)height;
+        p_glBlitFramebuffer(0,0,w,h,0,bottom_left?h:0,w,bottom_left?0:h,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+        if(scissor)p_glEnable(GL_SCISSOR_TEST);
+    }
+    glReadBuffer((GLenum)read_buffer);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER,(GLuint)read_fbo);p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER,(GLuint)draw_fbo);
+    if(!ok)return 0;
+    out->texture=share_texture[slot];out->width=width;out->height=height;out->slot=slot;out->generation=share_generation[slot];out->image=share_image[slot];
+    out->ready=eh_desktop_share_mark();share_last=slot;share_next=(slot+1)%EH_SHARED_SLOTS;return 1;
+}
+int eh_gl_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){
+    if(!gl_context||share_last<0)return 0;
+    unsigned w=share_w[share_last],h=share_h[share_last];if(!w||!h)return 0;
+    GLint read_fbo=0,pack_buffer=0,saved[4];const GLenum rules[]={GL_PACK_ALIGNMENT,GL_PACK_ROW_LENGTH,GL_PACK_SKIP_ROWS,GL_PACK_SKIP_PIXELS};
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read_fbo);glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&pack_buffer);
+    for(int i=0;i<4;i++){glGetIntegerv(rules[i],&saved[i]);glPixelStorei(rules[i],i?0:4);}
+    p_glBindBuffer(GL_PIXEL_PACK_BUFFER,0);p_glBindFramebuffer(GL_READ_FRAMEBUFFER,share_buffer);
+    p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,share_texture[share_last],0);
+    int ok=p_glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+    if(ok){
+        glReadPixels(0,0,(GLsizei)w,(GLsizei)h,GL_RGBA,GL_UNSIGNED_BYTE,out);
+        for(size_t i=0,n=(size_t)w*h;i<n;i++){uint32_t p=out[i];out[i]=((p&0xff)<<16)|(p&0xff00)|((p>>16)&0xff);}
+        *out_w=w;*out_h=h;
+    }
+    for(int i=0;i<4;i++)glPixelStorei(rules[i],saved[i]);
+    p_glBindBuffer(GL_PIXEL_PACK_BUFFER,(GLuint)pack_buffer);p_glBindFramebuffer(GL_READ_FRAMEBUFFER,(GLuint)read_fbo);
+    return ok;
+}
+#else
+int eh_gl_share(unsigned width,unsigned height,int bottom_left,eh_shared_frame *out){(void)width;(void)height;(void)bottom_left;(void)out;return 0;}
+int eh_gl_capture(uint32_t *out,unsigned *out_w,unsigned *out_h){(void)out;(void)out_w;(void)out_h;return 0;}
+#endif
 
 void eh_gl_destroy(void){
     if(gl_context){

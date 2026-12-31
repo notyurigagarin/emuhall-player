@@ -27,7 +27,7 @@ Point EmuHall at your games folder and it recognizes what you have, finds the ar
 <td width="33%"><img src=".github/assets/screen-pause.jpg" alt="EmuHall pause menu" /></td>
 </tr></table>
 
-- **27 consoles, one app.** From the Atari 2600 to the Wii and the 3DS. [See the full list](#consoles-and-engines).
+- **30 consoles, one app.** From the Atari 2600 to the Dreamcast, the Wii and the 3DS. [See the full list](#consoles-and-engines).
 - **Nothing to set up.** No emulators to hunt down and no cores to configure. Games are recognized by their contents, not their file names, and `.zip` and `.7z` archives work as they are.
 - **Made for a controller.** Every screen works with a gamepad. Xbox, PlayStation, Switch and generic pads get their own button prompts.
 - **Made for your phone too.** Touch controls drawn for each console, which you can move, resize and fade, plus Bluetooth and USB controllers.
@@ -61,18 +61,20 @@ Point EmuHall at your games folder and it recognizes what you have, finds the ar
 | | Nintendo DS | [melonDS DS](https://github.com/JesseTG/melonds-ds) |
 | | Nintendo 3DS | [Azahar](https://github.com/azahar-emu/azahar), built without key loading, so it cannot decrypt games |
 | | Virtual Boy | [Beetle VB](https://github.com/libretro/beetle-vb-libretro) |
-| **Sony** | PlayStation | [PCSX ReARMed](https://github.com/libretro/pcsx_rearmed) |
+| **Sony** | PlayStation | [SwanStation](https://github.com/libretro/swanstation) |
 | | PlayStation 2 | EmuHall PS2, from [PCEE2](https://github.com/WizzardSK/pcee2-libretro) and [PCSX2](https://github.com/PCSX2/pcsx2); [ARMSX2](https://github.com/ARMSX2/ARMSX2) on Android |
 | | PSP | [PPSSPP](https://github.com/hrydgard/ppsspp) |
 | **Sega** | Mega Drive / Genesis, Sega CD | [Genesis Plus GX](https://github.com/libretro/Genesis-Plus-GX) |
 | | Master System, Game Gear | [Genesis Plus GX](https://github.com/libretro/Genesis-Plus-GX), [Gearsystem](https://github.com/drhelius/Gearsystem) |
+| | Dreamcast | [Flycast](https://github.com/flyinghead/flycast) |
 | **NEC** | PC Engine / TurboGrafx-16, PC Engine CD | [Beetle PCE Fast](https://github.com/libretro/beetle-pce-fast-libretro) |
-| **SNK** | Neo Geo Pocket, Neo Geo Pocket Color | [Beetle NeoPop](https://github.com/libretro/beetle-ngp-libretro) |
+| **SNK** | Neo Geo, Neo Geo CD | [Geolith](https://github.com/libretro/geolith-libretro) |
+| | Neo Geo Pocket, Neo Geo Pocket Color | [Beetle NeoPop](https://github.com/libretro/beetle-ngp-libretro) |
 | **Bandai** | WonderSwan, WonderSwan Color | [Beetle Cygne](https://github.com/libretro/beetle-wswan-libretro) |
 | **Atari** | Atari 2600 | [Stella](https://github.com/stella-emu/stella) |
 | | Atari 7800 | [ProSystem](https://github.com/libretro/prosystem-libretro) |
 
-PlayStation 2, Sega CD, PC Engine CD and Famicom Disk System games need system files (BIOS) from your own console.
+PlayStation 2, Neo Geo, Neo Geo CD, Sega CD, PC Engine CD and Famicom Disk System games need system files (BIOS) from your own console.
 
 Each engine keeps its own licence and is credited on [getemuhall.com/credits](https://getemuhall.com/credits/). Their complete source is published beside each release.
 
