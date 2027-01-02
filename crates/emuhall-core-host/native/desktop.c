@@ -1526,14 +1526,15 @@ static void draw_loading(void){
 #include <SDL3/SDL_opengl_glext.h>
 #endif
 /* Marks in one context's commands that the other waits for on the graphics card. */
-static GLsync (APIENTRY *sync_make)(GLenum,GLbitfield);static void (APIENTRY *sync_wait)(GLsync,GLbitfield,GLuint64);static void (APIENTRY *sync_delete)(GLsync);static void (APIENTRY *sync_flush)(void);
+static GLsync (APIENTRY *sync_make)(GLenum,GLbitfield);static void (APIENTRY *sync_wait)(GLsync,GLbitfield,GLuint64);static void (APIENTRY *sync_delete)(GLsync);static void (APIENTRY *sync_flush)(void);static void (APIENTRY *sync_finish)(void);
 static int sync_load(void){
     if(sync_flush)return 1;
-    void *f[4]={eh_desktop_gl_proc("glFenceSync"),eh_desktop_gl_proc("glWaitSync"),eh_desktop_gl_proc("glDeleteSync"),eh_desktop_gl_proc("glFlush")};
-    if(!f[0]||!f[1]||!f[2]||!f[3])return 0;
-    memcpy(&sync_make,&f[0],sizeof(f[0]));memcpy(&sync_wait,&f[1],sizeof(f[0]));memcpy(&sync_delete,&f[2],sizeof(f[0]));memcpy(&sync_flush,&f[3],sizeof(f[0]));return 1;
+    void *f[5]={eh_desktop_gl_proc("glFenceSync"),eh_desktop_gl_proc("glWaitSync"),eh_desktop_gl_proc("glDeleteSync"),eh_desktop_gl_proc("glFlush"),eh_desktop_gl_proc("glFinish")};
+    if(!f[0]||!f[1]||!f[2]||!f[3]||!f[4])return 0;
+    memcpy(&sync_make,&f[0],sizeof(f[0]));memcpy(&sync_wait,&f[1],sizeof(f[0]));memcpy(&sync_delete,&f[2],sizeof(f[0]));memcpy(&sync_finish,&f[4],sizeof(f[0]));memcpy(&sync_flush,&f[3],sizeof(f[0]));return 1;
 }
-void *eh_desktop_share_mark(void){void *s=(void*)sync_make(GL_SYNC_GPU_COMMANDS_COMPLETE,0);sync_flush();return s;}
+/* No mark could be made: nothing would wait for these commands, so they are finished here. */
+void *eh_desktop_share_mark(void){void *s=(void*)sync_make(GL_SYNC_GPU_COMMANDS_COMPLETE,0);if(s)sync_flush();else sync_finish();return s;}
 static void share_wait(void *mark){if(mark){sync_wait((GLsync)mark,0,GL_TIMEOUT_IGNORED);sync_delete((GLsync)mark);}}
 static void share_forget_mark(void *mark){if(mark)sync_delete((GLsync)mark);}
 static int share_possible(void){return sharing&&sync_load();}
@@ -1544,7 +1545,7 @@ static void share_forget_textures(int lost){(void)lost;}
 #else
 static EGLImageKHR (EGLAPIENTRY *image_make)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*);static EGLBoolean (EGLAPIENTRY *image_free)(EGLDisplay,EGLImageKHR);
 static EGLSyncKHR (EGLAPIENTRY *egl_sync_make)(EGLDisplay,EGLenum,const EGLint*);static EGLint (EGLAPIENTRY *egl_sync_wait)(EGLDisplay,EGLSyncKHR,EGLint);static EGLBoolean (EGLAPIENTRY *egl_sync_free)(EGLDisplay,EGLSyncKHR);
-static void (*image_bind)(unsigned,void*);static void (*gles_gen)(int,unsigned*);static void (*gles_delete)(int,const unsigned*);static void (*gles_bind)(unsigned,unsigned);static void (*gles_flush)(void);static unsigned (*gles_error)(void);
+static void (*image_bind)(unsigned,void*);static void (*gles_gen)(int,unsigned*);static void (*gles_delete)(int,const unsigned*);static void (*gles_bind)(unsigned,unsigned);static void (*gles_flush)(void);static void (*gles_finish)(void);static unsigned (*gles_error)(void);
 static unsigned share_names[EH_SHARED_SLOTS],share_seen[EH_SHARED_SLOTS];
 static int share_possible(void){
     static int known=-1;if(known>=0)return known&&egl_context!=EGL_NO_CONTEXT&&renderer&&!strcmp(p_SDL_GetRendererName(renderer),"opengles2");
@@ -1553,10 +1554,10 @@ static int share_possible(void){
     if(!has||!strstr(has,"EGL_KHR_gl_texture_2D_image")||!strstr(has,"EGL_KHR_fence_sync")||!strstr(has,"EGL_KHR_wait_sync")){fprintf(stderr,"This phone's OpenGL ES cannot share pictures between contexts; frames are read back\n");return 0;}
 #define SHARE_LOAD(field,name) {void *f=eh_desktop_gl_proc(name);if(!f)return 0;memcpy(&field,&f,sizeof(f));}
     SHARE_LOAD(image_make,"eglCreateImageKHR")SHARE_LOAD(image_free,"eglDestroyImageKHR")SHARE_LOAD(egl_sync_make,"eglCreateSyncKHR")SHARE_LOAD(egl_sync_wait,"eglWaitSyncKHR")SHARE_LOAD(egl_sync_free,"eglDestroySyncKHR")
-    SHARE_LOAD(image_bind,"glEGLImageTargetTexture2DOES")SHARE_LOAD(gles_gen,"glGenTextures")SHARE_LOAD(gles_delete,"glDeleteTextures")SHARE_LOAD(gles_bind,"glBindTexture")SHARE_LOAD(gles_flush,"glFlush")SHARE_LOAD(gles_error,"glGetError")
+    SHARE_LOAD(image_bind,"glEGLImageTargetTexture2DOES")SHARE_LOAD(gles_gen,"glGenTextures")SHARE_LOAD(gles_delete,"glDeleteTextures")SHARE_LOAD(gles_bind,"glBindTexture")SHARE_LOAD(gles_flush,"glFlush")SHARE_LOAD(gles_finish,"glFinish")SHARE_LOAD(gles_error,"glGetError")
     known=1;return 1;
 }
-void *eh_desktop_share_mark(void){EGLSyncKHR s=egl_sync_make(egl_display,EGL_SYNC_FENCE_KHR,NULL);gles_flush();return s==EGL_NO_SYNC_KHR?NULL:s;}
+void *eh_desktop_share_mark(void){EGLSyncKHR s=egl_sync_make(egl_display,EGL_SYNC_FENCE_KHR,NULL);if(s==EGL_NO_SYNC_KHR){gles_finish();return NULL;}gles_flush();return s;}
 static void share_wait(void *mark){if(mark){egl_sync_wait(egl_display,mark,0);egl_sync_free(egl_display,mark);}}
 static void share_forget_mark(void *mark){if(mark)egl_sync_free(egl_display,mark);}
 int eh_desktop_share_export(unsigned name,void **image){
@@ -1732,7 +1733,10 @@ static int show_picture(const uint32_t *pixels,eh_shared_frame *shared,unsigned 
 int eh_desktop_video(const uint32_t *pixels,unsigned w,unsigned h,int integer,int smooth){return pixels?show_picture(pixels,NULL,w,h,integer,smooth):0;}
 int eh_desktop_video_shared(eh_shared_frame *frame,int integer){
     int ok=show_picture(NULL,frame,frame->width,frame->height,integer,0);
-    eh_desktop_share_unused(frame); /* only set when nothing was drawn */
+    /* A picture passed over because the launcher still holds every buffer keeps what it waits for: the engine may not
+       bring another, and then this same one is drawn a moment later. Dropped here (2.1.0), it was drawn before the
+       graphics card had finished it, and the screen showed the slot's picture of three frames before. */
+    if(!ok)eh_desktop_share_unused(frame);
     return ok;
 }
 /* The picture itself, by the graphics card's shaders (present.c). */

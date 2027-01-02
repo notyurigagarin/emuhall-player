@@ -20,6 +20,19 @@ fn d3d_presentation_resizes_and_honors_display_aspect() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_picture_passed_over_keeps_what_it_waits_for() {
+    let output = Command::new(env!("EH_LAUNCHER_BUSY_TEST"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn audio_pacing_distinguishes_healthy_refills_from_real_shortages() {
     let output = Command::new(env!("EH_AUDIO_PACING_TEST")).output().unwrap();

@@ -262,6 +262,28 @@ END
         audio_test.display()
     );
     println!("cargo:rerun-if-changed=../../tests/libretro-fake-cores/audio-pacing.c");
+    // The launcher holding every buffer (Linux presentation): desktop.c itself, whose other halves are never called.
+    if target == "linux" {
+        let busy_test = out.join("launcher-busy");
+        assert!(compiler
+            .to_command()
+            .args([
+                "-std=c11",
+                "../../tests/libretro-fake-cores/launcher-busy.c",
+                "-Wl,--unresolved-symbols=ignore-all",
+                "-o",
+            ])
+            .arg(&busy_test)
+            .args(["-ldl", "-lm"])
+            .status()
+            .expect("compile the busy launcher check")
+            .success());
+        println!(
+            "cargo:rustc-env=EH_LAUNCHER_BUSY_TEST={}",
+            busy_test.display()
+        );
+    }
+    println!("cargo:rerun-if-changed=../../tests/libretro-fake-cores/launcher-busy.c");
     let ra_test = out.join(if target == "windows" {
         "n64-achievements.exe"
     } else {
